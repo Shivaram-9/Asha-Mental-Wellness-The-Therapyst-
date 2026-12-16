@@ -386,6 +386,199 @@
             margin-top: auto;
             padding-top: 20px;
         }
+
+        /* Admin Dashboard Tabs & Feedback Management Styles */
+        .moderation-container.wide-mode {
+            max-width: 960px;
+        }
+
+        .admin-nav-tabs {
+            display: flex;
+            gap: 10px;
+            justify-content: center;
+            margin-bottom: 24px;
+            flex-wrap: wrap;
+        }
+
+        .admin-tab-btn {
+            padding: 10px 20px;
+            border-radius: 999px;
+            border: 1.5px solid var(--border-color);
+            background: var(--bg-base);
+            color: var(--text-secondary);
+            font-weight: 600;
+            font-size: 0.92rem;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+
+        .admin-tab-btn.active {
+            background: var(--primary-dark);
+            color: #ffffff;
+            border-color: var(--primary-dark);
+        }
+
+        .filter-pills-row {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            justify-content: center;
+            margin: 18px 0 22px 0;
+        }
+
+        .filter-pill-btn {
+            padding: 7px 15px;
+            border-radius: 999px;
+            border: 1px solid var(--border-color);
+            background: var(--bg-base);
+            color: var(--text-secondary);
+            font-size: 0.85rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+
+        .filter-pill-btn.active {
+            background: var(--primary);
+            color: #ffffff;
+            border-color: var(--primary);
+        }
+
+        .fb-admin-list {
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            text-align: left;
+        }
+
+        .fb-admin-card {
+            background: var(--bg-base);
+            border: 1px solid var(--border-color);
+            border-radius: 14px;
+            padding: 20px;
+            transition: box-shadow 0.2s ease;
+        }
+
+        .fb-admin-card:hover {
+            box-shadow: var(--shadow-sm);
+        }
+
+        .fb-card-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-bottom: 10px;
+        }
+
+        .fb-tag-badges {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin: 10px 0;
+        }
+
+        .fb-tag-badge {
+            display: inline-block;
+            padding: 4px 10px;
+            border-radius: 999px;
+            background: #ffffff;
+            border: 1px solid rgba(130, 168, 157, 0.35);
+            font-size: 0.78rem;
+            color: var(--text-secondary);
+        }
+
+        .fb-card-actions {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-top: 14px;
+            padding-top: 12px;
+            border-top: 1px solid rgba(130, 168, 157, 0.16);
+        }
+
+        .fb-card-btn {
+            padding: 8px 14px;
+            border-radius: 8px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            cursor: pointer;
+            border: none;
+            transition: all 0.2s ease;
+        }
+
+        .fb-btn-view {
+            background: #ffffff;
+            color: var(--primary-dark);
+            border: 1px solid var(--border-color);
+        }
+
+        .fb-btn-approve {
+            background: var(--primary);
+            color: #ffffff;
+        }
+
+        .fb-btn-approve:hover:not(:disabled) {
+            background: var(--primary-dark);
+        }
+
+        .fb-btn-reject {
+            background: transparent;
+            color: var(--danger);
+            border: 1px solid rgba(220, 38, 38, 0.35);
+        }
+
+        .fb-btn-reject:hover:not(:disabled) {
+            background: rgba(220, 38, 38, 0.08);
+        }
+
+        .admin-login-box {
+            max-width: 420px;
+            margin: 16px auto;
+            padding: 24px;
+            background: var(--bg-base);
+            border: 1px solid var(--border-color);
+            border-radius: 14px;
+            text-align: left;
+        }
+
+        .admin-input {
+            width: 100%;
+            padding: 11px 14px;
+            border-radius: 8px;
+            border: 1px solid rgba(130, 168, 157, 0.4);
+            font-family: inherit;
+            font-size: 0.95rem;
+            margin: 8px 0 14px 0;
+        }
+
+        .admin-modal-backdrop {
+            position: fixed;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.55);
+            display: none;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            z-index: 999;
+        }
+
+        .admin-modal-backdrop.open {
+            display: flex;
+        }
+
+        .admin-modal-dialog {
+            background: #ffffff;
+            border-radius: 18px;
+            max-width: 640px;
+            width: 100%;
+            max-height: 88vh;
+            overflow-y: auto;
+            padding: 28px;
+            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.2);
+            text-align: left;
+        }
     </style>
 </head>
 <body>
@@ -416,6 +609,10 @@
         <p>&copy; 2003 Asha Suhasini Mental Wellness - The Therapyst. All rights reserved.</p>
     </footer>
 
+    <div id="adminDetailModal" class="admin-modal-backdrop" onclick="if(event.target===this) closeAdminDetailModal()">
+        <div class="admin-modal-dialog" id="adminDetailModalContent"></div>
+    </div>
+
     <script>
         // API Configuration
         const API_URL = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
@@ -424,13 +621,42 @@
 
         // URL Parameters
         const urlParams = new URLSearchParams(window.location.search);
+        const itemType = urlParams.get('type') || 'review';
         const reviewId = urlParams.get('id');
         const token = urlParams.get('token');
         const requestedAction = urlParams.get('action') || 'approve';
         const urlStatus = urlParams.get('status');
+        const requestedView = urlParams.get('view') || 'overview';
+        const urlPortalToken = urlParams.get('portalToken');
+
+        const ADMIN_TOKEN_STORAGE_KEY = 'asha_admin_portal_token';
+        if (urlPortalToken) {
+            try {
+                sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, urlPortalToken);
+                urlParams.delete('portalToken');
+                const cleanSearch = urlParams.toString();
+                const cleanUrl = window.location.pathname + (cleanSearch ? `?${cleanSearch}` : '');
+                window.history.replaceState({}, document.title, cleanUrl);
+            } catch (e) {}
+        }
+
+        function getStoredAdminToken() {
+            try {
+                return sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || '';
+            } catch (e) {
+                return '';
+            }
+        }
+
+        function clearStoredAdminToken() {
+            try {
+                sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+            } catch (e) {}
+        }
 
         const dynamicView = document.getElementById('dynamicView');
         const loadingView = document.getElementById('loadingView');
+        const mainContainer = document.querySelector('.moderation-container');
 
         function showLoading(title, subtitle) {
             loadingView.style.display = 'block';
@@ -470,12 +696,16 @@
             }
         }
 
-        // Fetch Review Verification Info
+        // Fetch Review or Feedback Verification Info
         async function loadReviewModeration(attempt = 1) {
-            // Case 1: Accessed without parameters — display administrative dashboard overview
+            // Case 1: Accessed without parameters — display administrative dashboard overview / feedback management
             if (!reviewId || !token) {
-                renderDashboard();
+                renderDashboard(requestedView === 'feedback' ? 'feedback' : 'overview');
                 return;
+            }
+
+            if (itemType === 'feedback') {
+                return loadSingleFeedbackModeration(attempt);
             }
 
             // Case 2: Fetch moderation details securely from backend
@@ -767,8 +997,174 @@
             showDynamic(html);
         }
 
-        // Render Overview Dashboard if no token is passed
-        async function renderDashboard() {
+        // =========================================================================
+        // SINGLE FEEDBACK MODERATION (FROM EMAIL LINK ?type=feedback&id=...&token=...)
+        // =========================================================================
+        async function loadSingleFeedbackModeration(attempt = 1) {
+            showLoading(
+                attempt > 1 ? `Warming up server (attempt ${attempt} of 15)…` : 'Connecting to server…',
+                'Verifying session feedback authorization and details.'
+            );
+
+            try {
+                const response = await fetch(`${API_URL}/api/feedback/action?id=${encodeURIComponent(reviewId)}&token=${encodeURIComponent(token)}&format=json`, {
+                    headers: { 'Accept': 'application/json' },
+                    signal: AbortSignal.timeout(15000)
+                });
+
+                if ((response.status === 502 || response.status === 503) && attempt < 15) {
+                    showLoading(`Server starting up (attempt ${attempt} of 15)…`, 'Render is waking the backend instance. Re-checking in 3 seconds…');
+                    await new Promise(r => setTimeout(r, 3000));
+                    return loadSingleFeedbackModeration(attempt + 1);
+                }
+
+                if (!response.ok) {
+                    const errData = await response.json().catch(() => ({}));
+                    renderError(errData.error || `Server responded with status ${response.status}`);
+                    return;
+                }
+
+                const data = await response.json();
+                if (data.status === 'already_approved') {
+                    renderSingleFeedbackAlready('Approved', data.feedback);
+                } else if (data.status === 'already_rejected') {
+                    renderSingleFeedbackAlready('Rejected', data.feedback);
+                } else if (data.status === 'pending') {
+                    renderSingleFeedbackPending(data.feedback);
+                } else {
+                    renderError('Unknown feedback moderation state.');
+                }
+            } catch (err) {
+                if (attempt < 15) {
+                    showLoading(`Connecting to server (attempt ${attempt} of 15)…`, 'Backend service is warming up. Re-connecting in 3 seconds…');
+                    await new Promise(r => setTimeout(r, 3000));
+                    return loadSingleFeedbackModeration(attempt + 1);
+                }
+                renderNetworkError();
+            }
+        }
+
+        function renderSingleFeedbackPending(fb) {
+            const tagsHtml = (fb.selectedTags && fb.selectedTags.length > 0)
+                ? `<div class="fb-tag-badges">${fb.selectedTags.map(t => `<span class="fb-tag-badge">${escapeHTML(t)}</span>`).join('')}</div>`
+                : '<p style="font-size:0.9rem; color:var(--text-muted); font-style:italic; margin:8px 0;">No quick feedback tags selected.</p>';
+            const consentStr = fb.publicConsent
+                ? (fb.displayNameConsent ? 'Yes — Public Display with Name' : 'Yes — Public Display (Anonymous)')
+                : 'No — Keep Private';
+
+            showDynamic(`
+                <div class="state-container">
+                    <span class="status-badge badge-pending">Action Required</span>
+                    <h2 class="state-title">Moderate Session Feedback</h2>
+                    <p class="state-desc">Review the client session feedback submission below before approving or rejecting.</p>
+
+                    <div class="review-details-box">
+                        <div class="review-header-row">
+                            <span class="reviewer-name">${escapeHTML(fb.customerName)}</span>
+                            <span class="reviewer-stars">${formatStars(fb.rating)}</span>
+                        </div>
+                        <div class="reviewer-meta">
+                            <span><strong>Service:</strong> ${escapeHTML(fb.serviceName)}</span>
+                            <span><strong>Submitted:</strong> ${escapeHTML(formatDate(fb.submittedAt))}</span>
+                            <span><strong>Consent:</strong> ${escapeHTML(consentStr)}</span>
+                        </div>
+                        ${tagsHtml}
+                        ${fb.writtenFeedback ? `<div class="review-message-quote">"${escapeHTML(fb.writtenFeedback)}"</div>` : ''}
+                        ${fb.otherFeedback ? `<div class="review-message-quote" style="border-left-color:var(--gold);"><strong>Other:</strong> ${escapeHTML(fb.otherFeedback)}</div>` : ''}
+                    </div>
+
+                    <div class="actions-group">
+                        <button id="btnFbApprove" class="btn btn-approve" onclick="performSingleFeedbackModeration('approve')">
+                            <span>&#10003; Approve Feedback</span>
+                        </button>
+                        <button id="btnFbReject" class="btn btn-reject" onclick="performSingleFeedbackModeration('reject')">
+                            <span>&#10005; Reject Feedback</span>
+                        </button>
+                    </div>
+                </div>
+            `);
+        }
+
+        async function performSingleFeedbackModeration(action, attempt = 1) {
+            const actionLabel = action === 'approve' ? 'Approving feedback…' : 'Rejecting feedback…';
+            showLoading(actionLabel, 'Updating moderation status securely in MongoDB.');
+            try {
+                const res = await fetch(`${API_URL}/api/feedback/action`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                    signal: AbortSignal.timeout(15000),
+                    body: JSON.stringify({ id: reviewId, token: token, action })
+                });
+                if ((res.status === 502 || res.status === 503) && attempt < 6) {
+                    await new Promise(r => setTimeout(r, 3000));
+                    return performSingleFeedbackModeration(action, attempt + 1);
+                }
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data.success) {
+                    const isApp = action === 'approve';
+                    showDynamic(`
+                        <div class="state-container">
+                            <span class="status-badge ${isApp ? 'badge-success' : 'badge-already'}">${escapeHTML(data.moderationStatus)}</span>
+                            <div class="state-icon">${isApp ? '🎉' : '🔒'}</div>
+                            <h2 class="state-title">${isApp ? 'Session Feedback Approved!' : 'Session Feedback Rejected'}</h2>
+                            <p class="state-desc">${isApp ? 'Approved feedback with client public consent is now eligible for display under Client Session Feedback.' : 'The feedback has been marked Rejected and kept private.'}</p>
+                            <div class="actions-group" style="justify-content:center; max-width:480px; margin:24px auto 0 auto;">
+                                <a href="/review-management.html?view=feedback" class="btn btn-gold"><span>Feedback Management</span></a>
+                                <a href="/" class="btn btn-secondary"><span>Return to Website</span></a>
+                            </div>
+                        </div>
+                    `);
+                } else {
+                    renderError(data.error || 'Failed to complete feedback moderation.');
+                }
+            } catch (e) {
+                renderError('Network request failed while moderating feedback.');
+            }
+        }
+
+        function renderSingleFeedbackAlready(status, fb) {
+            const isApp = status === 'Approved';
+            showDynamic(`
+                <div class="state-container">
+                    <span class="status-badge ${isApp ? 'badge-success' : 'badge-already'}">${status}</span>
+                    <div class="state-icon">${isApp ? '✅' : '🔒'}</div>
+                    <h2 class="state-title">Feedback Already ${status}</h2>
+                    <p class="state-desc">${isApp ? 'This session feedback was already approved.' : 'This session feedback was previously rejected and remains private.'}</p>
+                    ${fb ? `<div class="review-details-box" style="margin:20px auto; max-width:580px;"><div class="review-header-row"><span class="reviewer-name">${escapeHTML(fb.customerName)}</span><span class="reviewer-stars">${formatStars(fb.rating)}</span></div><p style="font-size:0.92rem; color:var(--text-secondary);">${escapeHTML(fb.serviceName)}</p></div>` : ''}
+                    <div class="actions-group" style="justify-content:center; max-width:480px; margin:20px auto 0 auto;">
+                        <a href="/review-management.html?view=feedback" class="btn btn-gold"><span>Feedback Management</span></a>
+                        <a href="/" class="btn btn-secondary"><span>Return to Website</span></a>
+                    </div>
+                </div>
+            `);
+        }
+
+        // =========================================================================
+        // ADMIN PORTAL DASHBOARD (REVIEWS OVERVIEW + FEEDBACK MANAGEMENT SECTION)
+        // =========================================================================
+        let activeDashboardTab = 'overview';
+        let activeFeedbackStatusFilter = 'All';
+        let cachedAdminFeedback = [];
+
+        function renderDashboardTabs(tab) {
+            return `
+                <div class="admin-nav-tabs">
+                    <button type="button" class="admin-tab-btn ${tab === 'overview' ? 'active' : ''}" onclick="renderDashboard('overview')">Reviews Overview</button>
+                    <button type="button" class="admin-tab-btn ${tab === 'feedback' ? 'active' : ''}" onclick="renderDashboard('feedback')">Feedback Management</button>
+                </div>
+            `;
+        }
+
+        async function renderDashboard(tab = 'overview') {
+            activeDashboardTab = tab;
+            if (mainContainer) {
+                mainContainer.classList.toggle('wide-mode', tab === 'feedback');
+            }
+
+            if (tab === 'feedback') {
+                return renderFeedbackManagementSection();
+            }
+
             let statsHtml = `
                 <div class="stats-grid">
                     <div class="stat-card">
@@ -784,27 +1180,30 @@
 
             const html = `
                 <div class="state-container">
-                    <span class="status-badge badge-already">Review Management Portal</span>
+                    ${renderDashboardTabs('overview')}
+                    <span class="status-badge badge-already">Admin &amp; Moderation Portal</span>
                     <h2 class="state-title">Asha Suhasini Mental Wellness</h2>
                     <p class="state-desc">
-                        This administrative interface verifies and manages client reviews. When a visitor submits a review, a secure, single-use moderation link is sent directly to your administrative email.
+                        Manage client reviews and post-session feedback submissions securely.
                     </p>
 
                     ${statsHtml}
 
                     <div style="background: var(--bg-base); padding: 20px; border-radius: 12px; border: 1px solid var(--border-color); text-align: left; margin: 20px auto; max-width: 580px;">
-                        <h3 style="color: var(--primary-dark); font-size: 1.05rem; margin-bottom: 8px;">How Review Moderation Works:</h3>
+                        <h3 style="color: var(--primary-dark); font-size: 1.05rem; margin-bottom: 8px;">How Moderation Works:</h3>
                         <ol style="padding-left: 20px; color: var(--text-secondary); font-size: 0.95rem; line-height: 1.7;">
-                            <li>A client submits feedback through the website review form.</li>
-                            <li>The review enters a <strong>Pending</strong> state and is not shown publicly.</li>
-                            <li>You receive an email notification containing one-click moderation links.</li>
-                            <li>Clicking the link opens this portal, allowing you to preview and confirm approval or rejection.</li>
+                            <li>Public reviews and post-session feedback always start in a <strong>Pending</strong> state.</li>
+                            <li>Only <strong>Approved</strong> feedback with explicit client <strong>Public Consent</strong> appears under Client Session Feedback.</li>
+                            <li>Use the <strong>Feedback Management</strong> tab above to filter, inspect, approve, or reject session feedback.</li>
                         </ol>
                     </div>
 
-                    <div class="actions-group" style="justify-content: center; max-width: 480px; margin: 24px auto 0 auto;">
+                    <div class="actions-group" style="justify-content: center; max-width: 520px; margin: 24px auto 0 auto;">
+                        <button type="button" class="btn btn-approve" onclick="renderDashboard('feedback')">
+                            <span>Open Feedback Management</span>
+                        </button>
                         <a href="/#reviews" class="btn btn-gold">
-                            <span>View Live Reviews on Website</span>
+                            <span>View Live Reviews</span>
                         </a>
                         <a href="/" class="btn btn-secondary">
                             <span>Return to Homepage</span>
@@ -833,12 +1232,286 @@
                 } catch(e) {
                     if (statsAttempt < 6) {
                         setTimeout(() => fetchStats(statsAttempt + 1), 3500);
-                    } else {
-                        console.warn('Could not load dashboard stats:', e);
                     }
                 }
             }
             fetchStats();
+        }
+
+        async function renderFeedbackManagementSection(attempt = 1) {
+            const adminToken = getStoredAdminToken();
+            if (!adminToken) {
+                return renderAdminSignInView();
+            }
+
+            showLoading(
+                attempt > 1 ? `Loading Feedback Management (attempt ${attempt} of 12)…` : 'Loading Feedback Management…',
+                'Fetching submitted client session feedback records securely.'
+            );
+
+            try {
+                const res = await fetch(`${API_URL}/api/admin/feedback?status=${encodeURIComponent(activeFeedbackStatusFilter)}`, {
+                    headers: {
+                        'Accept': 'application/json',
+                        'x-admin-token': adminToken
+                    },
+                    cache: 'no-store',
+                    signal: AbortSignal.timeout(15000)
+                });
+
+                if ((res.status === 502 || res.status === 503) && attempt < 12) {
+                    await new Promise(r => setTimeout(r, 3000));
+                    return renderFeedbackManagementSection(attempt + 1);
+                }
+
+                if (res.status === 401 || res.status === 403) {
+                    clearStoredAdminToken();
+                    return renderAdminSignInView('Your admin session expired or is unauthorized. Please sign in again.');
+                }
+
+                if (!res.ok) {
+                    const errData = await res.json().catch(() => ({}));
+                    return showDynamic(`
+                        <div class="state-container">
+                            ${renderDashboardTabs('feedback')}
+                            <span class="status-badge badge-error">Error</span>
+                            <h2 class="state-title">Could Not Load Feedback</h2>
+                            <p class="state-desc">${escapeHTML(errData.error || 'Failed to load feedback records.')}</p>
+                            <button type="button" class="btn btn-approve" style="max-width:240px;" onclick="renderFeedbackManagementSection()">Retry</button>
+                        </div>
+                    `);
+                }
+
+                const data = await res.json();
+                cachedAdminFeedback = Array.isArray(data.feedback) ? data.feedback : [];
+                const counts = data.counts || { All: 0, Pending: 0, Approved: 0, Rejected: 0 };
+
+                const filtersHtml = ['All', 'Pending', 'Approved', 'Rejected'].map(st => `
+                    <button type="button" class="filter-pill-btn ${activeFeedbackStatusFilter === st ? 'active' : ''}" onclick="setFeedbackFilter('${st}')">
+                        ${st} (${counts[st] ?? 0})
+                    </button>
+                `).join('');
+
+                const listHtml = cachedAdminFeedback.length === 0
+                    ? `<p style="text-align:center; padding:28px 12px; color:var(--text-secondary); font-style:italic;">No session feedback records found under <strong>${escapeHTML(activeFeedbackStatusFilter)}</strong>.</p>`
+                    : `<div class="fb-admin-list">${cachedAdminFeedback.map(fb => {
+                        const statusBadgeClass = fb.moderationStatus === 'Approved'
+                            ? 'badge-success'
+                            : (fb.moderationStatus === 'Rejected' ? 'badge-error' : 'badge-pending');
+                        const consentText = fb.publicConsent
+                            ? (fb.displayNameConsent ? 'Public (With Name)' : 'Public (Anonymous)')
+                            : 'Private Only';
+                        const tagsPreview = (fb.selectedTags || []).slice(0, 6).map(t => `<span class="fb-tag-badge">${escapeHTML(t)}</span>`).join('');
+                        const moreTags = (fb.selectedTags || []).length > 6 ? `<span class="fb-tag-badge">+${fb.selectedTags.length - 6} more</span>` : '';
+
+                        return `
+                            <div class="fb-admin-card" data-fb-id="${escapeHTML(fb.id)}">
+                                <div class="fb-card-header">
+                                    <div>
+                                        <div style="font-weight:700; font-size:1.08rem; color:var(--primary-dark);">${escapeHTML(fb.customerName)}</div>
+                                        <div style="font-size:0.88rem; color:var(--text-secondary); margin-top:2px;">
+                                            <strong>Service:</strong> ${escapeHTML(fb.serviceName)} &bull; <strong>Submitted:</strong> ${escapeHTML(formatDate(fb.submittedAt))}
+                                        </div>
+                                    </div>
+                                    <div style="text-align:right;">
+                                        <div class="reviewer-stars" style="font-size:1.05rem;">${formatStars(fb.rating)}</div>
+                                        <span class="status-badge ${statusBadgeClass}" style="margin:4px 0 0 0; font-size:0.72rem; padding:4px 10px;">${escapeHTML(fb.moderationStatus)}</span>
+                                    </div>
+                                </div>
+                                <div style="font-size:0.82rem; color:var(--text-muted); margin-bottom:6px;">
+                                    <strong>Consent:</strong> ${escapeHTML(consentText)}
+                                </div>
+                                ${tagsPreview ? `<div class="fb-tag-badges">${tagsPreview}${moreTags}</div>` : ''}
+                                ${fb.writtenFeedback ? `<div class="review-message-quote" style="font-size:0.92rem; padding:10px 14px; margin:8px 0 0 0;">"${escapeHTML(fb.writtenFeedback)}"</div>` : ''}
+                                <div class="fb-card-actions">
+                                    <button type="button" class="fb-card-btn fb-btn-view" onclick="openAdminFeedbackDetail('${escapeHTML(fb.id)}')">View Full Feedback</button>
+                                    ${fb.moderationStatus !== 'Approved' ? `<button type="button" class="fb-card-btn fb-btn-approve" onclick="moderateFeedbackRecord('${escapeHTML(fb.id)}', 'approve')">Approve Feedback</button>` : ''}
+                                    ${fb.moderationStatus !== 'Rejected' ? `<button type="button" class="fb-card-btn fb-btn-reject" onclick="moderateFeedbackRecord('${escapeHTML(fb.id)}', 'reject')">Reject Feedback</button>` : ''}
+                                </div>
+                            </div>
+                        `;
+                    }).join('')}</div>`;
+
+                showDynamic(`
+                    <div class="state-container">
+                        ${renderDashboardTabs('feedback')}
+                        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:8px;">
+                            <span class="status-badge badge-already" style="margin:0;">Session Feedback Management</span>
+                            <button type="button" class="fb-card-btn fb-btn-view" onclick="signOutAdminPortal()">Sign Out</button>
+                        </div>
+                        <h2 class="state-title" style="margin-top:8px;">Client Session Feedback Moderation</h2>
+                        <div class="filter-pills-row">
+                            ${filtersHtml}
+                        </div>
+                        ${listHtml}
+                    </div>
+                `);
+            } catch (err) {
+                if (attempt < 12) {
+                    await new Promise(r => setTimeout(r, 3000));
+                    return renderFeedbackManagementSection(attempt + 1);
+                }
+                renderNetworkError();
+            }
+        }
+
+        function setFeedbackFilter(status) {
+            activeFeedbackStatusFilter = status;
+            renderFeedbackManagementSection();
+        }
+
+        function signOutAdminPortal() {
+            clearStoredAdminToken();
+            renderAdminSignInView();
+        }
+
+        function renderAdminSignInView(notice = '') {
+            if (mainContainer) mainContainer.classList.remove('wide-mode');
+            showDynamic(`
+                <div class="state-container">
+                    ${renderDashboardTabs('feedback')}
+                    <span class="status-badge badge-pending">Admin Authentication Required</span>
+                    <h2 class="state-title">Feedback Management Portal</h2>
+                    <p class="state-desc">
+                        Sign in using your administrator passcode or open the portal link from any Feedback Notification email.
+                    </p>
+                    <form id="adminSignInForm" class="admin-login-box" onsubmit="event.preventDefault(); submitAdminSignIn();">
+                        ${notice ? `<p style="color:var(--danger); font-size:0.88rem; margin-bottom:10px; font-weight:600;">${escapeHTML(notice)}</p>` : ''}
+                        <label for="adminPasscodeInput" style="font-weight:600; font-size:0.9rem; color:var(--primary-dark);">Administrator Passcode</label>
+                        <input type="password" id="adminPasscodeInput" class="admin-input" placeholder="Enter admin passcode" required autocomplete="current-password">
+                        <div id="adminSignInError" style="color:var(--danger); font-size:0.86rem; margin-bottom:10px; display:none;"></div>
+                        <button type="submit" id="adminSignInBtn" class="btn btn-approve" style="width:100%;">Unlock Feedback Management</button>
+                    </form>
+                </div>
+            `);
+        }
+
+        async function submitAdminSignIn() {
+            const passcodeEl = document.getElementById('adminPasscodeInput');
+            const errEl = document.getElementById('adminSignInError');
+            const btnEl = document.getElementById('adminSignInBtn');
+            const passcode = passcodeEl ? passcodeEl.value.trim() : '';
+            if (!passcode) return;
+
+            if (errEl) errEl.style.display = 'none';
+            if (btnEl) {
+                btnEl.disabled = true;
+                btnEl.textContent = 'Verifying…';
+            }
+
+            try {
+                const res = await fetch(`${API_URL}/api/admin/login`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: AbortSignal.timeout(15000),
+                    body: JSON.stringify({ passcode })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data.success && data.token) {
+                    sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, data.token);
+                    renderFeedbackManagementSection();
+                } else {
+                    if (errEl) {
+                        errEl.textContent = data.error || 'Invalid credentials.';
+                        errEl.style.display = 'block';
+                    }
+                }
+            } catch (e) {
+                if (errEl) {
+                    errEl.textContent = 'Network error verifying credentials. Please try again.';
+                    errEl.style.display = 'block';
+                }
+            } finally {
+                if (btnEl) {
+                    btnEl.disabled = false;
+                    btnEl.textContent = 'Unlock Feedback Management';
+                }
+            }
+        }
+
+        function openAdminFeedbackDetail(fbId) {
+            const fb = cachedAdminFeedback.find(x => x.id === fbId);
+            if (!fb) return;
+            const modal = document.getElementById('adminDetailModal');
+            const content = document.getElementById('adminDetailModalContent');
+            if (!modal || !content) return;
+
+            const tagsHtml = (fb.selectedTags && fb.selectedTags.length > 0)
+                ? `<div class="fb-tag-badges">${fb.selectedTags.map(t => `<span class="fb-tag-badge">${escapeHTML(t)}</span>`).join('')}</div>`
+                : '<p style="font-size:0.9rem; color:var(--text-muted); font-style:italic;">No quick tags selected.</p>';
+            const consentStr = fb.publicConsent
+                ? (fb.displayNameConsent ? 'Yes — Public Display with Customer Name' : 'Yes — Public Display (Anonymous)')
+                : 'No — Keep Private';
+
+            content.innerHTML = `
+                <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border-color); padding-bottom:12px; margin-bottom:16px;">
+                    <h3 style="font-family:var(--font-display); color:var(--primary-dark); margin:0;">Full Session Feedback</h3>
+                    <button type="button" onclick="closeAdminDetailModal()" style="background:none; border:none; font-size:1.6rem; cursor:pointer; color:var(--text-muted);">&times;</button>
+                </div>
+                <p><strong>Customer:</strong> ${escapeHTML(fb.customerName)}</p>
+                <p><strong>Service:</strong> ${escapeHTML(fb.serviceName)} ${fb.serviceDuration ? `(${escapeHTML(fb.serviceDuration)})` : ''}</p>
+                <p><strong>Rating:</strong> <span class="reviewer-stars">${formatStars(fb.rating)}</span> (${fb.rating}/5)</p>
+                <p><strong>Status:</strong> ${escapeHTML(fb.moderationStatus)}</p>
+                <p><strong>Submitted:</strong> ${escapeHTML(new Date(fb.submittedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }))} (IST)</p>
+                ${fb.approvedAt ? `<p><strong>Approved:</strong> ${escapeHTML(new Date(fb.approvedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }))} (IST)</p>` : ''}
+                <p><strong>Public Consent:</strong> ${escapeHTML(consentStr)}</p>
+                <div style="margin-top:14px;">
+                    <strong>Selected Feedback Statements (${(fb.selectedTags || []).length}):</strong>
+                    ${tagsHtml}
+                </div>
+                ${fb.writtenFeedback ? `<div style="margin-top:12px;"><strong>Written Feedback:</strong><div class="review-message-quote">${escapeHTML(fb.writtenFeedback)}</div></div>` : ''}
+                ${fb.otherFeedback ? `<div style="margin-top:12px;"><strong>Other Comments:</strong><div class="review-message-quote" style="border-left-color:var(--gold);">${escapeHTML(fb.otherFeedback)}</div></div>` : ''}
+                <div class="actions-group" style="margin-top:20px;">
+                    ${fb.moderationStatus !== 'Approved' ? `<button type="button" class="btn btn-approve" onclick="closeAdminDetailModal(); moderateFeedbackRecord('${escapeHTML(fb.id)}', 'approve')">Approve Feedback</button>` : ''}
+                    ${fb.moderationStatus !== 'Rejected' ? `<button type="button" class="btn btn-reject" onclick="closeAdminDetailModal(); moderateFeedbackRecord('${escapeHTML(fb.id)}', 'reject')">Reject Feedback</button>` : ''}
+                    <button type="button" class="btn btn-secondary" onclick="closeAdminDetailModal()">Close</button>
+                </div>
+            `;
+            modal.classList.add('open');
+        }
+
+        function closeAdminDetailModal() {
+            const modal = document.getElementById('adminDetailModal');
+            if (modal) modal.classList.remove('open');
+        }
+
+        async function moderateFeedbackRecord(fbId, action) {
+            const adminToken = getStoredAdminToken();
+            if (!adminToken) return renderAdminSignInView();
+
+            showLoading(
+                action === 'approve' ? 'Approving feedback…' : 'Rejecting feedback…',
+                'Updating feedback moderation status in MongoDB.'
+            );
+
+            try {
+                const res = await fetch(`${API_URL}/api/admin/feedback/${encodeURIComponent(fbId)}/moderate`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                        'x-admin-token': adminToken
+                    },
+                    signal: AbortSignal.timeout(15000),
+                    body: JSON.stringify({ action })
+                });
+
+                if (res.status === 401 || res.status === 403) {
+                    clearStoredAdminToken();
+                    return renderAdminSignInView('Admin session expired. Please sign in again.');
+                }
+
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data.success) {
+                    return renderFeedbackManagementSection();
+                } else {
+                    alert(data.error || 'Failed to moderate feedback.');
+                    return renderFeedbackManagementSection();
+                }
+            } catch (e) {
+                alert('Network error updating feedback moderation.');
+                return renderFeedbackManagementSection();
+            }
         }
 
         // Start loading
