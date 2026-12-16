@@ -126,6 +126,11 @@ const BookingSchema = new mongoose.Schema({
     adminBookingNotificationError: String,
     adminPaymentNotificationSent: { type: Boolean, default: false },
     adminPaymentNotificationError: String,
+    feedbackToken: { type: String, default: null },
+    sessionStartTime: { type: Date, default: null },
+    sessionEndTime: { type: Date, default: null },
+    feedbackSubmitted: { type: Boolean, default: false },
+    feedbackSubmittedAt: { type: Date, default: null },
     createdAt: { type: Date, default: Date.now },
     actionTimestamp: Date
 });
@@ -1517,7 +1522,10 @@ app.post('/api/book', async (req, res) => {
     try {
         const normalizedEmail = email.trim().toLowerCase();
         const approvalToken = crypto.randomBytes(32).toString('hex');
+        const feedbackToken = crypto.randomBytes(32).toString('hex');
         const tokenExpiry = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
+        const sessionStartTime = parsedNew.startIST;
+        const sessionEndTime = new Date(sessionStartTime.getTime() + durationMinutes * 60 * 1000);
 
         // Query active bookings for interval conflict detection
         const activeBookings = await Booking.find({ date, status: { $in: ['pending', 'approved'] } });
@@ -1551,6 +1559,9 @@ app.post('/api/book', async (req, res) => {
             status: 'pending',
             paymentStatus: 'pending_payment',
             approvalToken,
+            feedbackToken,
+            sessionStartTime,
+            sessionEndTime,
             tokenExpiry
         });
         
@@ -1675,6 +1686,8 @@ app.post('/api/book', async (req, res) => {
             status: 'pending',
             paymentStatus: 'pending_payment',
             bookingId: newBooking._id.toString(),
+            feedbackToken: newBooking.feedbackToken,
+            sessionEndTime: newBooking.sessionEndTime ? newBooking.sessionEndTime.toISOString() : null,
             message: 'Your booking request has been submitted and is awaiting confirmation.',
             service: serviceData.name,
             duration: serviceData.duration,
@@ -1749,6 +1762,9 @@ app.post('/api/book/payment', async (req, res) => {
         booking.utr = trimmedUtr;
         booking.paymentStatus = 'pending_verification';
         booking.paymentSubmittedAt = new Date();
+        if (!booking.feedbackToken) {
+            booking.feedbackToken = crypto.randomBytes(32).toString('hex');
+        }
         if (validScreenshot) {
             booking.paymentScreenshot = validScreenshot;
         }
@@ -1875,6 +1891,8 @@ app.post('/api/book/payment', async (req, res) => {
             success: true,
             message: 'Payment reference submitted successfully and is awaiting verification.',
             paymentStatus: 'Pending Verification',
+            bookingId: booking._id.toString(),
+            feedbackToken: booking.feedbackToken,
             service: booking.service,
             fee: booking.feeFormatted,
             date: booking.date,
@@ -2915,6 +2933,18 @@ app.post('/api/book/action', async (req, res) => {
             booking.approvalToken = null;
             booking.tokenExpiry = null;
         }
+        if (action === 'approve' && (!booking.sessionStartTime || !booking.sessionEndTime) && booking.date && booking.slot) {
+            const parsedTimes = parseSlotToTime(booking.date, booking.slot);
+            if (parsedTimes) {
+                const durMin = booking.durationMinutes || getServiceDurationMinutes(booking.service, booking.duration);
+                booking.sessionStartTime = parsedTimes.startIST;
+                booking.sessionEndTime = new Date(parsedTimes.startIST.getTime() + durMin * 60 * 1000);
+                booking.durationMinutes = durMin;
+            }
+        }
+        if (action === 'approve' && !booking.feedbackToken) {
+            booking.feedbackToken = crypto.randomBytes(32).toString('hex');
+        }
         await booking.save();
 
         const color = action === 'approve' ? '#2e7d32' : '#c62828';
@@ -2970,6 +3000,1043 @@ app.post('/api/book/action', async (req, res) => {
     }
 
 });
+
+// ============================================================================
+// SESSION FEEDBACK SYSTEM (Collection, Eligibility, Public Display, Admin)
+// ============================================================================
+
+const FEEDBACK_CATEGORIES = [
+    {
+        id: 'comfort_trust',
+        title: 'A. Comfort & Trust',
+        tags: [
+            'I felt comfortable during the session.',
+            'I felt heard and understood.',
+            'I felt safe sharing my thoughts.',
+            'The therapist was warm and welcoming.',
+            'I was treated with respect.',
+            'I felt free to express myself.'
+        ]
+    },
+    {
+        id: 'understanding_communication',
+        title: 'B. Understanding & Communication',
+        tags: [
+            'My concerns were understood.',
+            'The therapist listened patiently.',
+            'The conversation was meaningful.',
+            'The guidance was clear and helpful.',
+            'I received thoughtful suggestions.',
+            'I felt encouraged to express myself.'
+        ]
+    },
+    {
+        id: 'session_experience',
+        title: 'C. Session Experience',
+        tags: [
+            'The session was engaging.',
+            'The session was well structured.',
+            'The environment felt comfortable.',
+            'The session met my expectations.',
+            'The time was used effectively.',
+            'The overall experience was positive.'
+        ]
+    },
+    {
+        id: 'personal_growth',
+        title: 'D. Personal Growth & Support',
+        tags: [
+            'I gained a better understanding of myself.',
+            'I learned a new perspective.',
+            'I feel encouraged to work on myself.',
+            'I gained useful coping strategies.',
+            'I feel more confident moving forward.',
+            'The session helped me reflect positively.'
+        ]
+    },
+    {
+        id: 'overall_satisfaction',
+        title: 'E. Overall Satisfaction',
+        tags: [
+            'I would recommend this service.',
+            'I would consider booking another session.',
+            'I appreciated the personalised approach.',
+            'I appreciated the patience and kindness.',
+            'I found the session valuable.',
+            'Overall, I am satisfied with my experience.'
+        ]
+    }
+];
+
+const ALLOWED_FEEDBACK_TAGS = new Set(FEEDBACK_CATEGORIES.flatMap(cat => cat.tags));
+
+const FeedbackSchema = new mongoose.Schema({
+    bookingId: { type: mongoose.Schema.Types.ObjectId, ref: 'Booking', required: true, unique: true },
+    customerName: { type: String, required: true, trim: true },
+    serviceName: { type: String, required: true, trim: true },
+    serviceDuration: { type: String, default: '' },
+    rating: { type: Number, required: true, min: 1, max: 5 },
+    selectedTags: [{ type: String }],
+    writtenFeedback: { type: String, default: '', maxlength: 2000 },
+    otherFeedback: { type: String, default: '', maxlength: 1000 },
+    publicConsent: { type: Boolean, default: false },
+    displayNameConsent: { type: Boolean, default: false },
+    moderationStatus: { type: String, enum: ['Pending', 'Approved', 'Rejected'], default: 'Pending' },
+    approvalToken: { type: String, default: null },
+    tokenExpiry: { type: Date, default: null },
+    submittedAt: { type: Date, default: Date.now },
+    approvedAt: { type: Date, default: null },
+    rejectedAt: { type: Date, default: null },
+    updatedAt: { type: Date, default: Date.now },
+    // Notification tracking
+    adminNotificationSent: { type: Boolean, default: false },
+    adminNotificationError: { type: String, default: null },
+    notificationProviderUsed: { type: String, default: null },
+    notificationRecipients: [{ type: String }],
+    notificationAttempts: { type: Number, default: 0 },
+    lastNotificationAttemptAt: { type: Date, default: null }
+});
+FeedbackSchema.index({ moderationStatus: 1, submittedAt: -1 });
+FeedbackSchema.index({ moderationStatus: 1, publicConsent: 1, approvedAt: -1 });
+const Feedback = mongoose.model('Feedback', FeedbackSchema);
+
+function safeCompareStrings(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const bufA = Buffer.from(a, 'utf8');
+    const bufB = Buffer.from(b, 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getAdminSigningKey() {
+    const key = process.env.ADMIN_SECRET || process.env.ADMIN_PASSWORD || process.env.GOOGLE_RELAY_SECRET || process.env.MONGODB_URI;
+    if (key) return String(key);
+    if (process.env.NODE_ENV === 'test') return 'test-admin-hmac-key-only';
+    return null;
+}
+
+function createAdminPortalToken(expiresInMs = 12 * 60 * 60 * 1000) {
+    const key = getAdminSigningKey();
+    if (!key) return null;
+    const payload = {
+        scope: 'admin_portal',
+        exp: Date.now() + expiresInMs,
+        nonce: crypto.randomBytes(8).toString('hex')
+    };
+    const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sigHex = crypto.createHmac('sha256', key).update(payloadB64).digest('hex');
+    return `${payloadB64}.${sigHex}`;
+}
+
+function verifyAdminPortalToken(token) {
+    if (!token || typeof token !== 'string') return false;
+    const key = getAdminSigningKey();
+    if (!key) return false;
+    const parts = token.split('.');
+    if (parts.length !== 2) return false;
+    const [payloadB64, sigHex] = parts;
+    const expectedSig = crypto.createHmac('sha256', key).update(payloadB64).digest('hex');
+    if (!safeCompareStrings(sigHex, expectedSig)) return false;
+    try {
+        const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+        if (!payload || payload.scope !== 'admin_portal' || typeof payload.exp !== 'number') return false;
+        return Date.now() < payload.exp;
+    } catch (e) {
+        return false;
+    }
+}
+
+function getConfiguredAdminPasscodes() {
+    return [
+        process.env.ADMIN_PASSWORD,
+        process.env.ADMIN_SECRET,
+        process.env.GOOGLE_RELAY_SECRET
+    ].filter(v => typeof v === 'string' && v.trim().length > 0).map(v => v.trim());
+}
+
+function isAuthorizedAdminRequest(req) {
+    const authHeader = req.headers['authorization'] || '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const headerToken = (req.headers['x-admin-token'] || bearerToken || req.query.adminToken || '').toString().trim();
+
+    if (headerToken && verifyAdminPortalToken(headerToken)) {
+        return true;
+    }
+
+    const headerSecret = (req.headers['x-admin-secret'] || '').toString().trim();
+    if (headerSecret) {
+        const passcodes = getConfiguredAdminPasscodes();
+        for (const p of passcodes) {
+            if (safeCompareStrings(headerSecret, p)) return true;
+        }
+    }
+    return false;
+}
+
+function computeBookingSessionTimes(booking) {
+    if (!booking || !booking.date || !booking.slot) return null;
+    const parsed = parseSlotToTime(booking.date, booking.slot);
+    if (!parsed) return null;
+
+    const catalogService = getBackendServiceData(booking.service || booking.serviceKey);
+    const durationMinutes = booking.durationMinutes
+        || (catalogService ? catalogService.durationMinutes : null)
+        || getServiceDurationMinutes(booking.service, booking.duration);
+
+    const sessionStartTime = booking.sessionStartTime ? new Date(booking.sessionStartTime) : parsed.startIST;
+    const sessionEndTime = booking.sessionEndTime
+        ? new Date(booking.sessionEndTime)
+        : new Date(sessionStartTime.getTime() + durationMinutes * 60 * 1000);
+
+    if (isNaN(sessionStartTime.getTime()) || isNaN(sessionEndTime.getTime())) return null;
+
+    return {
+        sessionStartTime,
+        sessionEndTime,
+        durationMinutes
+    };
+}
+
+async function evaluateBookingFeedbackEligibility(booking, nowMs = Date.now()) {
+    if (!booking) {
+        return { eligible: false, shouldRemoveFromClient: true, reason: 'not_found' };
+    }
+
+    if (booking.status === 'rejected' || booking.status === 'cancelled') {
+        return { eligible: false, shouldRemoveFromClient: true, reason: 'booking_rejected' };
+    }
+
+    if (booking.paymentStatus === 'rejected') {
+        return { eligible: false, shouldRemoveFromClient: true, reason: 'payment_rejected' };
+    }
+
+    if (booking.feedbackSubmitted) {
+        return { eligible: false, alreadySubmitted: true, shouldRemoveFromClient: true, reason: 'already_submitted' };
+    }
+
+    // Check Feedback collection directly for absolute persistence accuracy
+    try {
+        const existingFeedback = await Feedback.findOne({ bookingId: booking._id });
+        if (existingFeedback) {
+            return { eligible: false, alreadySubmitted: true, shouldRemoveFromClient: true, reason: 'already_submitted' };
+        }
+    } catch (dbErr) {
+        console.warn('Warning checking existing feedback during eligibility check:', dbErr.message);
+    }
+
+    if (booking.status !== 'approved') {
+        return { eligible: false, shouldRemoveFromClient: false, reason: 'booking_pending' };
+    }
+
+    if (booking.paymentStatus !== 'paid') {
+        return { eligible: false, shouldRemoveFromClient: false, reason: 'payment_not_verified' };
+    }
+
+    const times = computeBookingSessionTimes(booking);
+    if (!times) {
+        return { eligible: false, shouldRemoveFromClient: true, reason: 'invalid_session' };
+    }
+
+    const { sessionStartTime, sessionEndTime, durationMinutes } = times;
+    const endMs = sessionEndTime.getTime();
+
+    if (nowMs < endMs) {
+        return {
+            eligible: false,
+            waitingForSessionEnd: true,
+            shouldRemoveFromClient: false,
+            bookingId: booking._id.toString(),
+            serviceName: booking.service,
+            durationMinutes,
+            sessionStartTime: sessionStartTime.toISOString(),
+            sessionEndTime: sessionEndTime.toISOString(),
+            msUntilEnd: endMs - nowMs,
+            reason: 'before_session_end'
+        };
+    }
+
+    return {
+        eligible: true,
+        shouldRemoveFromClient: false,
+        bookingId: booking._id.toString(),
+        customerName: booking.name,
+        serviceName: booking.service,
+        serviceDuration: booking.duration || `${durationMinutes} min`,
+        durationMinutes,
+        sessionDate: booking.date,
+        sessionSlot: booking.slot,
+        sessionStartTime: sessionStartTime.toISOString(),
+        sessionEndTime: sessionEndTime.toISOString()
+    };
+}
+
+async function sendFeedbackNotification(feedback, { isRetry = false } = {}) {
+    if (!feedback) {
+        return { emailDelivered: false, deliveryError: 'No feedback record provided' };
+    }
+
+    if (feedback.adminNotificationSent && !isRetry) {
+        return {
+            emailDelivered: true,
+            alreadyDelivered: true,
+            providerUsed: feedback.notificationProviderUsed,
+            recipients: feedback.notificationRecipients
+        };
+    }
+
+    const { recipientsCsv, recipientList } = getAdminEmailRecipients({ purpose: 'feedback' });
+    if (!recipientsCsv || recipientList.length === 0) {
+        const err = 'No valid admin recipients resolved for feedback notification.';
+        feedback.notificationAttempts = (feedback.notificationAttempts || 0) + 1;
+        feedback.lastNotificationAttemptAt = new Date();
+        feedback.adminNotificationError = err;
+        await feedback.save().catch(() => {});
+        return { emailDelivered: false, deliveryError: err };
+    }
+
+    const frontendBase = process.env.FRONTEND_URL || 'https://ashasuhasini.com';
+    const approveLink = `${frontendBase}/review-management.html?type=feedback&id=${feedback._id}&token=${feedback.approvalToken}&action=approve`;
+    const rejectLink = `${frontendBase}/review-management.html?type=feedback&id=${feedback._id}&token=${feedback.approvalToken}&action=reject`;
+    const portalToken = createAdminPortalToken(7 * 24 * 60 * 60 * 1000);
+    const dashboardLink = portalToken
+        ? `${frontendBase}/review-management.html?view=feedback&portalToken=${encodeURIComponent(portalToken)}`
+        : `${frontendBase}/review-management.html?view=feedback`;
+
+    const formattedDate = feedback.submittedAt
+        ? new Date(feedback.submittedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+        : new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+
+    const tagsHtml = (feedback.selectedTags && feedback.selectedTags.length > 0)
+        ? `<ul style="margin: 6px 0; padding-left: 18px; color: #1e293b;">${feedback.selectedTags.map(t => `<li style="margin-bottom:4px;">${escapeHtml(t)}</li>`).join('')}</ul>`
+        : '<span style="color:#64748b; font-style:italic;">No quick tags selected</span>';
+
+    const consentLabel = feedback.publicConsent
+        ? (feedback.displayNameConsent ? 'Yes — Public Display with Customer Name' : 'Yes — Public Display (Anonymous)')
+        : 'No — Keep Private (Internal Only)';
+
+    const subject = `NEW SESSION FEEDBACK (${feedback.rating}★): ${feedback.serviceName} - Asha Suhasini Mental Wellness`;
+    const htmlBody = `
+        <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 620px; margin: 0 auto; padding: 24px; border: 1px solid #e0e0e0; border-radius: 8px; background-color: #ffffff;">
+            <div style="border-bottom: 2px solid #82a89d; padding-bottom: 16px; margin-bottom: 20px;">
+                <h2 style="color: #2c4a3e; margin: 0; font-size: 22px;">New Session Feedback Submitted</h2>
+                <p style="color: #666; margin: 4px 0 0 0; font-size: 14px;">A client submitted post-session feedback. Moderation is required before any public display.</p>
+            </div>
+
+            <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; font-size: 14px;">
+                <tr>
+                    <td style="padding: 8px 0; color: #555; width: 165px; font-weight: 600;">Customer Name:</td>
+                    <td style="padding: 8px 0; color: #111; font-weight: 600;">${escapeHtml(feedback.customerName)}</td>
+                </tr>
+                <tr>
+                    <td style="padding: 8px 0; color: #555; font-weight: 600;">Service:</td>
+                    <td style="padding: 8px 0; color: #111;">${escapeHtml(feedback.serviceName)}</td>
+                </tr>
+                <tr>
+                    <td style="padding: 8px 0; color: #555; font-weight: 600;">Experience Rating:</td>
+                    <td style="padding: 8px 0; color: #f59e0b; font-weight: bold; font-size: 16px;">${'★'.repeat(feedback.rating)}${'☆'.repeat(5 - feedback.rating)} (${feedback.rating} / 5)</td>
+                </tr>
+                <tr>
+                    <td style="padding: 8px 0; color: #555; font-weight: 600;">Public Display Consent:</td>
+                    <td style="padding: 8px 0; color: #111; font-weight: 600;">${escapeHtml(consentLabel)}</td>
+                </tr>
+                <tr>
+                    <td style="padding: 8px 0; color: #555; font-weight: 600;">Submitted At:</td>
+                    <td style="padding: 8px 0; color: #111;">${escapeHtml(formattedDate)} (IST)</td>
+                </tr>
+                <tr>
+                    <td style="padding: 8px 0; color: #555; font-weight: 600;">Moderation Status:</td>
+                    <td style="padding: 8px 0;"><span style="display:inline-block; padding:3px 8px; background:#fef3c7; color:#92400e; border-radius:4px; font-weight:600; font-size:12px;">${escapeHtml(feedback.moderationStatus)}</span></td>
+                </tr>
+            </table>
+
+            <div style="margin-bottom: 16px; background: #f8fafc; padding: 14px; border-radius: 6px; border: 1px solid #e2e8f0;">
+                <p style="margin: 0 0 6px 0; color: #334155; font-weight: 600;">Selected Feedback Statements:</p>
+                ${tagsHtml}
+            </div>
+
+            ${feedback.writtenFeedback ? `
+            <div style="margin-bottom: 16px;">
+                <p style="color: #555; font-weight: 600; margin: 0 0 6px 0;">Written Feedback:</p>
+                <blockquote style="margin: 0; padding: 14px; background-color: #f7faf9; border-left: 4px solid #82a89d; border-radius: 4px; color: #222; font-size: 14px; line-height: 1.6; white-space: pre-wrap;">"${escapeHtml(feedback.writtenFeedback)}"</blockquote>
+            </div>` : ''}
+
+            ${feedback.otherFeedback ? `
+            <div style="margin-bottom: 16px;">
+                <p style="color: #555; font-weight: 600; margin: 0 0 6px 0;">Other Comments:</p>
+                <blockquote style="margin: 0; padding: 14px; background-color: #fdfcf9; border-left: 4px solid #c5a66a; border-radius: 4px; color: #222; font-size: 14px; line-height: 1.6; white-space: pre-wrap;">${escapeHtml(feedback.otherFeedback)}</blockquote>
+            </div>` : ''}
+
+            <div style="border-top: 1px solid #e0e0e0; padding-top: 20px; text-align: center;">
+                <p style="color: #475569; font-size: 14px; margin: 0 0 14px 0;">Moderate this session feedback:</p>
+                <div style="margin-bottom: 12px;">
+                    <a href="${approveLink}" style="display: inline-block; padding: 11px 22px; background-color: #15803d; color: #ffffff; text-decoration: none; border-radius: 6px; font-weight: 600; margin: 4px;">APPROVE FEEDBACK</a>
+                    <a href="${rejectLink}" style="display: inline-block; padding: 11px 22px; background-color: #b91c1c; color: #ffffff; text-decoration: none; border-radius: 6px; font-weight: 600; margin: 4px;">REJECT FEEDBACK</a>
+                </div>
+                <div>
+                    <a href="${dashboardLink}" style="display: inline-block; padding: 10px 20px; background-color: #2c4a3e; color: #ffffff; text-decoration: none; border-radius: 6px; font-weight: 600; font-size: 13px;">Open Feedback Management Portal</a>
+                </div>
+            </div>
+        </div>
+    `;
+
+    let emailDelivered = false;
+    let deliveryError = null;
+    let providerUsed = null;
+
+    // 1. Primary: GAS Relay
+    const relayUrl = process.env.GOOGLE_REVIEW_RELAY_URL;
+    const relaySecret = process.env.GOOGLE_RELAY_SECRET;
+    if (relayUrl && relaySecret) {
+        try {
+            let relayResponse = await fetch(relayUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: AbortSignal.timeout(12000),
+                body: JSON.stringify({
+                    secret: relaySecret,
+                    to: recipientsCsv,
+                    subject,
+                    htmlBody
+                }),
+                redirect: 'manual'
+            });
+            if (relayResponse.status === 302 || relayResponse.status === 303) {
+                const location = relayResponse.headers.get('location');
+                if (location) relayResponse = await fetch(location, { method: 'GET' });
+            }
+            if (relayResponse.ok) {
+                const relayData = await relayResponse.json().catch(() => ({}));
+                if (relayData.success && relayData.emailSent !== false) {
+                    emailDelivered = true;
+                    providerUsed = 'gas-relay';
+                    deliveryError = null;
+                } else {
+                    deliveryError = relayData.error || relayData.emailError || 'Relay reported email failure';
+                    checkAndLogMailboxQuotaWarning(deliveryError);
+                }
+            } else {
+                deliveryError = `Google Relay HTTP ${relayResponse.status}`;
+            }
+        } catch (gasErr) {
+            deliveryError = `Google Relay network error: ${gasErr.message}`;
+        }
+    } else {
+        deliveryError = 'Google Relay URL or Secret is not configured in environment.';
+    }
+
+    // 2. Secondary fallback: Resend
+    if (!emailDelivered && process.env.RESEND_API_KEY) {
+        try {
+            const resend = new Resend(process.env.RESEND_API_KEY);
+            const resendResult = await resend.emails.send({
+                from: process.env.RESEND_FROM || 'feedback@ashasuhasini.com',
+                to: recipientList,
+                subject,
+                html: htmlBody
+            });
+            if (resendResult && !resendResult.error) {
+                emailDelivered = true;
+                providerUsed = 'resend';
+                deliveryError = null;
+            } else {
+                deliveryError = resendResult.error ? JSON.stringify(resendResult.error) : 'Resend error';
+            }
+        } catch (resendErr) {
+            deliveryError = `Resend exception: ${resendErr.message}`;
+        }
+    }
+
+    // 3. Tertiary fallback: Nodemailer SMTP
+    if (!emailDelivered && process.env.SMTP_USER && process.env.SMTP_PASS) {
+        try {
+            const transporter = nodemailer.createTransport({
+                service: 'gmail',
+                auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+            });
+            await transporter.sendMail({
+                from: process.env.SMTP_USER,
+                to: recipientsCsv,
+                subject,
+                html: htmlBody
+            });
+            emailDelivered = true;
+            providerUsed = 'smtp';
+            deliveryError = null;
+        } catch (smtpErr) {
+            deliveryError = `SMTP exception: ${smtpErr.message}`;
+        }
+    }
+
+    feedback.notificationAttempts = (feedback.notificationAttempts || 0) + 1;
+    feedback.lastNotificationAttemptAt = new Date();
+    feedback.notificationRecipients = recipientList;
+
+    if (emailDelivered) {
+        feedback.adminNotificationSent = true;
+        feedback.adminNotificationError = null;
+        feedback.notificationProviderUsed = providerUsed;
+    } else {
+        feedback.adminNotificationError = deliveryError ? String(deliveryError).slice(0, 500) : 'Notification delivery failed';
+        console.error(`[FEEDBACK NOTIFICATION] Failed for feedback ${feedback._id}: ${deliveryError}`);
+    }
+
+    try {
+        await feedback.save();
+    } catch (saveErr) {
+        console.error('Failed to persist feedback notification state:', saveErr);
+    }
+
+    return { emailDelivered, deliveryError, providerUsed };
+}
+
+// Admin Authentication Endpoints
+app.post('/api/admin/login', (req, res) => {
+    const passcode = req.body && req.body.passcode ? String(req.body.passcode).trim() : '';
+    const configuredPasscodes = getConfiguredAdminPasscodes();
+
+    if (configuredPasscodes.length === 0) {
+        return res.status(503).json({ error: 'Admin portal authentication is not configured on the server.' });
+    }
+
+    if (!passcode) {
+        return res.status(400).json({ error: 'Admin passcode is required.' });
+    }
+
+    const matched = configuredPasscodes.some(p => safeCompareStrings(passcode, p));
+    if (!matched) {
+        return res.status(401).json({ error: 'Invalid admin credentials.' });
+    }
+
+    const token = createAdminPortalToken(12 * 60 * 60 * 1000);
+    return res.json({
+        success: true,
+        token,
+        expiresInHours: 12
+    });
+});
+
+app.get('/api/admin/session', (req, res) => {
+    if (!isAuthorizedAdminRequest(req)) {
+        return res.status(401).json({ authenticated: false, error: 'Unauthorized' });
+    }
+    return res.json({ authenticated: true });
+});
+
+// Customer Eligibility Check (GET single or POST batch)
+async function handleEligibilityLookup(items) {
+    const results = [];
+    const nowMs = Date.now();
+    const safeItems = Array.isArray(items) ? items.slice(0, 20) : [];
+
+    for (const item of safeItems) {
+        const bookingId = item && item.bookingId ? String(item.bookingId).trim() : '';
+        const token = item && item.token ? String(item.token).trim() : '';
+
+        if (!bookingId || !token || !mongoose.Types.ObjectId.isValid(bookingId)) {
+            results.push({ bookingId, eligible: false, shouldRemoveFromClient: true, reason: 'invalid_credentials' });
+            continue;
+        }
+
+        const booking = await Booking.findById(bookingId);
+        if (!booking) {
+            results.push({ bookingId, eligible: false, shouldRemoveFromClient: true, reason: 'not_found' });
+            continue;
+        }
+
+        // Security: Never authorize feedback using only a booking ID
+        if (!booking.feedbackToken || !safeCompareStrings(booking.feedbackToken, token)) {
+            results.push({ bookingId, eligible: false, shouldRemoveFromClient: true, reason: 'unauthorized' });
+            continue;
+        }
+
+        const evalResult = await evaluateBookingFeedbackEligibility(booking, nowMs);
+        results.push(evalResult);
+    }
+    return results;
+}
+
+app.get('/api/feedback/eligibility', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const { bookingId, token } = req.query;
+    if (!bookingId || !token) {
+        return res.status(400).json({ error: 'bookingId and token are required.' });
+    }
+    try {
+        const [result] = await handleEligibilityLookup([{ bookingId, token }]);
+        if (result && result.reason === 'unauthorized') {
+            return res.status(403).json({ eligible: false, error: 'Invalid feedback authorization token.' });
+        }
+        return res.json(result || { eligible: false });
+    } catch (error) {
+        console.error('Feedback eligibility GET error:', error);
+        return res.status(500).json({ error: 'Server error checking feedback eligibility.' });
+    }
+});
+
+app.post('/api/feedback/eligibility', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const body = req.body || {};
+    const items = Array.isArray(body.items)
+        ? body.items
+        : (body.bookingId && body.token ? [{ bookingId: body.bookingId, token: body.token }] : []);
+
+    if (items.length === 0) {
+        return res.json({ results: [] });
+    }
+
+    try {
+        const results = await handleEligibilityLookup(items);
+        return res.json({ results });
+    } catch (error) {
+        console.error('Feedback eligibility POST error:', error);
+        return res.status(500).json({ error: 'Server error checking feedback eligibility.' });
+    }
+});
+
+// Submit Customer Session Feedback
+app.post('/api/feedback', async (req, res) => {
+    const body = req.body || {};
+    const bookingId = body.bookingId ? String(body.bookingId).trim() : '';
+    const token = body.token ? String(body.token).trim() : '';
+
+    if (!bookingId || !token) {
+        return res.status(400).json({ error: 'Booking reference and authorization token are required.' });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+        return res.status(400).json({ error: 'Invalid booking reference format.' });
+    }
+
+    const numRating = parseInt(body.rating, 10);
+    if (isNaN(numRating) || numRating < 1 || numRating > 5) {
+        return res.status(400).json({ error: 'Overall experience rating (1 to 5 stars) is required.' });
+    }
+
+    // Validate selectedTags strictly against authoritative 30 tags
+    let cleanTags = [];
+    if (body.selectedTags !== undefined) {
+        if (!Array.isArray(body.selectedTags)) {
+            return res.status(400).json({ error: 'selectedTags must be an array.' });
+        }
+        const seen = new Set();
+        for (const tag of body.selectedTags) {
+            const trimmedTag = String(tag || '').trim();
+            if (!trimmedTag) continue;
+            if (!ALLOWED_FEEDBACK_TAGS.has(trimmedTag)) {
+                return res.status(400).json({ error: `Invalid feedback tag provided: ${trimmedTag}` });
+            }
+            if (!seen.has(trimmedTag)) {
+                seen.add(trimmedTag);
+                cleanTags.push(trimmedTag);
+            }
+        }
+    }
+
+    const cleanWritten = body.writtenFeedback ? String(body.writtenFeedback).trim() : '';
+    const cleanOther = body.otherFeedback ? String(body.otherFeedback).trim() : '';
+
+    if (cleanWritten.length > 2000) {
+        return res.status(400).json({ error: 'Written feedback exceeds the maximum length of 2000 characters.' });
+    }
+    if (cleanOther.length > 1000) {
+        return res.status(400).json({ error: 'Other feedback exceeds the maximum length of 1000 characters.' });
+    }
+
+    const publicConsent = body.publicConsent === true || body.publicConsent === 'true';
+    const displayNameConsent = publicConsent && (body.displayNameConsent === true || body.displayNameConsent === 'true');
+
+    try {
+        const booking = await Booking.findById(bookingId);
+        if (!booking) {
+            return res.status(404).json({ error: 'Booking not found.' });
+        }
+
+        // Strictly verify booking-specific feedbackToken
+        if (!booking.feedbackToken || !safeCompareStrings(booking.feedbackToken, token)) {
+            return res.status(403).json({ error: 'Unauthorized feedback submission.' });
+        }
+
+        const evalResult = await evaluateBookingFeedbackEligibility(booking, Date.now());
+        if (evalResult.alreadySubmitted) {
+            return res.status(409).json({ error: 'Feedback has already been submitted for this session.', alreadySubmitted: true });
+        }
+        if (!evalResult.eligible) {
+            const reasonMsg = evalResult.waitingForSessionEnd
+                ? 'Feedback becomes available after your scheduled session ends.'
+                : 'This booking is not eligible for session feedback.';
+            return res.status(403).json({ error: reasonMsg, reason: evalResult.reason });
+        }
+
+        // Authoritative backend fields — never trust client-supplied names/service/status
+        const approvalToken = crypto.randomBytes(32).toString('hex');
+        const newFeedback = new Feedback({
+            bookingId: booking._id,
+            customerName: booking.name || 'Client',
+            serviceName: booking.service || 'Mental Wellness Session',
+            serviceDuration: booking.duration || `${evalResult.durationMinutes} min`,
+            rating: numRating,
+            selectedTags: cleanTags,
+            writtenFeedback: cleanWritten,
+            otherFeedback: cleanOther,
+            publicConsent,
+            displayNameConsent,
+            moderationStatus: 'Pending',
+            approvalToken,
+            tokenExpiry: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days
+            submittedAt: new Date(),
+            updatedAt: new Date()
+        });
+
+        try {
+            await newFeedback.save();
+        } catch (saveErr) {
+            if (saveErr && saveErr.code === 11000) {
+                return res.status(409).json({ error: 'Feedback has already been submitted for this session.', alreadySubmitted: true });
+            }
+            throw saveErr;
+        }
+
+        booking.feedbackSubmitted = true;
+        booking.feedbackSubmittedAt = new Date();
+        await booking.save().catch(e => console.error('Non-fatal error flagging booking feedbackSubmitted:', e));
+
+        // Non-blocking admin email notification (NEVER email customer)
+        try {
+            await sendFeedbackNotification(newFeedback);
+        } catch (emailErr) {
+            console.error('Non-blocking error sending admin feedback notification:', emailErr);
+        }
+
+        return res.status(201).json({
+            success: true,
+            message: 'Thank you for sharing your session feedback. It has been submitted for review.',
+            moderationStatus: newFeedback.moderationStatus
+        });
+    } catch (error) {
+        console.error('Feedback submission error:', error);
+        return res.status(500).json({ error: 'Failed to save session feedback. Please try again.' });
+    }
+});
+
+// Public Client Session Feedback Display (Strict Privacy & Consent Filtering)
+app.get('/api/feedback/public', async (req, res) => {
+    try {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+
+        let page = parseInt(req.query.page, 10) || 1;
+        let limit = parseInt(req.query.limit, 10) || 6;
+        if (page < 1) page = 1;
+        if (limit < 1) limit = 6;
+        if (limit > 20) limit = 20;
+        const skip = (page - 1) * limit;
+
+        const queryFilter = { moderationStatus: 'Approved', publicConsent: true };
+
+        const [records, total] = await Promise.all([
+            Feedback.find(queryFilter)
+                .sort({ approvedAt: -1, submittedAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .select('customerName displayNameConsent serviceName serviceDuration rating selectedTags writtenFeedback otherFeedback approvedAt submittedAt'),
+            Feedback.countDocuments(queryFilter)
+        ]);
+
+        // Transform safely: strip customerName unless displayNameConsent === true, never expose bookingId or PII
+        const safeFeedback = records.map(doc => ({
+            id: doc._id ? doc._id.toString() : undefined,
+            displayName: doc.displayNameConsent === true && doc.customerName ? doc.customerName : 'Anonymous Client',
+            isAnonymous: doc.displayNameConsent !== true,
+            serviceName: doc.serviceName,
+            serviceDuration: doc.serviceDuration,
+            rating: doc.rating,
+            selectedTags: Array.isArray(doc.selectedTags) ? doc.selectedTags : [],
+            writtenFeedback: doc.writtenFeedback || '',
+            otherFeedback: doc.otherFeedback || '',
+            approvedAt: doc.approvedAt || doc.submittedAt
+        }));
+
+        const totalPages = Math.ceil(total / limit);
+
+        return res.json({
+            feedback: safeFeedback,
+            pagination: {
+                page,
+                limit,
+                total,
+                totalPages,
+                hasNextPage: page < totalPages,
+                hasPreviousPage: page > 1
+            }
+        });
+    } catch (error) {
+        console.error('Error fetching public session feedback:', error);
+        return res.status(500).json({ error: 'Failed to load client session feedback.' });
+    }
+});
+
+// Per-record Email Moderation Inspection & Action (matching existing review-management flow)
+app.get('/api/feedback/action', async (req, res) => {
+    const { id, token, action, format } = req.query;
+    const isJson = (req.headers.accept && req.headers.accept.includes('application/json')) || format === 'json';
+    const frontendBase = process.env.FRONTEND_URL || 'https://ashasuhasini.com';
+
+    if (!id || !token) {
+        if (isJson) return res.status(400).json({ error: 'Missing required parameters: id and token.' });
+        return res.status(400).send('Missing required parameters: id and token.');
+    }
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+        if (isJson) return res.status(400).json({ error: 'Invalid feedback ID format.' });
+        return res.status(400).send('Invalid feedback ID format.');
+    }
+
+    try {
+        const feedback = await Feedback.findById(id);
+        if (!feedback) {
+            if (isJson) return res.status(404).json({ error: 'Feedback submission not found.' });
+            return res.status(404).send('Feedback submission not found.');
+        }
+
+        if (!isJson) {
+            const redirectUrl = `${frontendBase}/review-management.html?type=feedback&id=${encodeURIComponent(id)}&token=${encodeURIComponent(token)}${action ? `&action=${encodeURIComponent(action)}` : ''}`;
+            return res.redirect(302, redirectUrl);
+        }
+
+        const safeFeedbackPayload = {
+            id: feedback._id,
+            customerName: feedback.customerName,
+            serviceName: feedback.serviceName,
+            serviceDuration: feedback.serviceDuration,
+            rating: feedback.rating,
+            selectedTags: feedback.selectedTags,
+            writtenFeedback: feedback.writtenFeedback,
+            otherFeedback: feedback.otherFeedback,
+            publicConsent: feedback.publicConsent,
+            displayNameConsent: feedback.displayNameConsent,
+            moderationStatus: feedback.moderationStatus,
+            submittedAt: feedback.submittedAt,
+            approvedAt: feedback.approvedAt
+        };
+
+        if (feedback.moderationStatus === 'Approved') {
+            return res.json({ status: 'already_approved', feedback: safeFeedbackPayload });
+        }
+        if (feedback.moderationStatus === 'Rejected') {
+            return res.json({ status: 'already_rejected', feedback: safeFeedbackPayload });
+        }
+
+        if (!feedback.approvalToken || !safeCompareStrings(feedback.approvalToken, String(token))) {
+            return res.status(403).json({ error: 'Invalid or expired secure token.' });
+        }
+        if (feedback.tokenExpiry && feedback.tokenExpiry < new Date()) {
+            return res.status(403).json({ error: 'This feedback moderation link has expired.' });
+        }
+
+        return res.json({ status: 'pending', feedback: safeFeedbackPayload });
+    } catch (error) {
+        console.error('Feedback action GET error:', error);
+        if (isJson) return res.status(500).json({ error: 'Server error loading feedback moderation.' });
+        return res.status(500).send('Server error loading feedback moderation.');
+    }
+});
+
+app.post('/api/feedback/action', async (req, res) => {
+    const { id, token, action } = req.body || {};
+    const adminAuthorized = isAuthorizedAdminRequest(req);
+
+    if (!id || !action) {
+        return res.status(400).json({ error: 'Feedback id and action are required.' });
+    }
+    if (action !== 'approve' && action !== 'reject') {
+        return res.status(400).json({ error: 'Invalid action. Must be approve or reject.' });
+    }
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json({ error: 'Invalid feedback ID format.' });
+    }
+
+    try {
+        const feedback = await Feedback.findById(id);
+        if (!feedback) {
+            return res.status(404).json({ error: 'Feedback submission not found.' });
+        }
+
+        if (feedback.moderationStatus === 'Approved') {
+            if (action === 'approve') {
+                return res.json({ success: true, alreadyHandled: true, moderationStatus: 'Approved', message: 'This feedback has already been approved.' });
+            }
+            return res.status(400).json({ error: 'This feedback has already been approved.' });
+        }
+        if (feedback.moderationStatus === 'Rejected') {
+            if (action === 'reject') {
+                return res.json({ success: true, alreadyHandled: true, moderationStatus: 'Rejected', message: 'This feedback has already been rejected.' });
+            }
+            return res.status(400).json({ error: 'This feedback has already been rejected.' });
+        }
+
+        if (!adminAuthorized) {
+            if (!token || !feedback.approvalToken || !safeCompareStrings(feedback.approvalToken, String(token))) {
+                return res.status(403).json({ error: 'Invalid or expired authorization token.' });
+            }
+            if (feedback.tokenExpiry && feedback.tokenExpiry < new Date()) {
+                return res.status(403).json({ error: 'This moderation token has expired.' });
+            }
+        }
+
+        const now = new Date();
+        feedback.moderationStatus = action === 'approve' ? 'Approved' : 'Rejected';
+        if (action === 'approve') {
+            feedback.approvedAt = now;
+        } else {
+            feedback.rejectedAt = now;
+        }
+        feedback.updatedAt = now;
+        feedback.approvalToken = null;
+        feedback.tokenExpiry = null;
+        await feedback.save();
+
+        return res.json({
+            success: true,
+            moderationStatus: feedback.moderationStatus,
+            approvedAt: feedback.approvedAt,
+            message: action === 'approve' ? 'Session feedback approved successfully.' : 'Session feedback rejected and kept private.'
+        });
+    } catch (error) {
+        console.error('Feedback action POST error:', error);
+        return res.status(500).json({ error: 'Server error processing feedback moderation.' });
+    }
+});
+
+// Admin Feedback Management Dashboard API (Protected by Admin Auth)
+app.get('/api/admin/feedback', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!isAuthorizedAdminRequest(req)) {
+        return res.status(401).json({ error: 'Unauthorized. Valid admin authentication is required.' });
+    }
+
+    const rawStatus = req.query.status ? String(req.query.status).trim() : 'All';
+    const validStatuses = ['All', 'Pending', 'Approved', 'Rejected'];
+    const statusFilter = validStatuses.find(s => s.toLowerCase() === rawStatus.toLowerCase()) || 'All';
+
+    let page = parseInt(req.query.page, 10) || 1;
+    let limit = parseInt(req.query.limit, 10) || 25;
+    if (page < 1) page = 1;
+    if (limit < 1) limit = 25;
+    if (limit > 50) limit = 50;
+    const skip = (page - 1) * limit;
+
+    try {
+        const query = statusFilter === 'All' ? {} : { moderationStatus: statusFilter };
+        const [items, filteredTotal, allCount, pendingCount, approvedCount, rejectedCount] = await Promise.all([
+            Feedback.find(query)
+                .sort({ submittedAt: -1 })
+                .skip(skip)
+                .limit(limit),
+            Feedback.countDocuments(query),
+            Feedback.countDocuments({}),
+            Feedback.countDocuments({ moderationStatus: 'Pending' }),
+            Feedback.countDocuments({ moderationStatus: 'Approved' }),
+            Feedback.countDocuments({ moderationStatus: 'Rejected' })
+        ]);
+
+        const safeItems = items.map(doc => ({
+            id: doc._id.toString(),
+            customerName: doc.customerName,
+            serviceName: doc.serviceName,
+            serviceDuration: doc.serviceDuration,
+            rating: doc.rating,
+            selectedTags: Array.isArray(doc.selectedTags) ? doc.selectedTags : [],
+            writtenFeedback: doc.writtenFeedback || '',
+            otherFeedback: doc.otherFeedback || '',
+            publicConsent: Boolean(doc.publicConsent),
+            displayNameConsent: Boolean(doc.displayNameConsent),
+            moderationStatus: doc.moderationStatus,
+            submittedAt: doc.submittedAt,
+            approvedAt: doc.approvedAt,
+            rejectedAt: doc.rejectedAt,
+            updatedAt: doc.updatedAt
+        }));
+
+        return res.json({
+            feedback: safeItems,
+            counts: {
+                All: allCount,
+                Pending: pendingCount,
+                Approved: approvedCount,
+                Rejected: rejectedCount
+            },
+            pagination: {
+                page,
+                limit,
+                total: filteredTotal,
+                totalPages: Math.ceil(filteredTotal / limit)
+            }
+        });
+    } catch (error) {
+        console.error('Admin feedback list error:', error);
+        return res.status(500).json({ error: 'Failed to load admin feedback records.' });
+    }
+});
+
+app.post('/api/admin/feedback/:id/moderate', async (req, res) => {
+    if (!isAuthorizedAdminRequest(req)) {
+        return res.status(401).json({ error: 'Unauthorized. Valid admin authentication is required.' });
+    }
+
+    const { id } = req.params;
+    const { action } = req.body || {};
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json({ error: 'Invalid feedback ID format.' });
+    }
+    if (action !== 'approve' && action !== 'reject') {
+        return res.status(400).json({ error: 'Action must be "approve" or "reject".' });
+    }
+
+    try {
+        const feedback = await Feedback.findById(id);
+        if (!feedback) {
+            return res.status(404).json({ error: 'Feedback record not found.' });
+        }
+
+        const now = new Date();
+        feedback.moderationStatus = action === 'approve' ? 'Approved' : 'Rejected';
+        if (action === 'approve') {
+            feedback.approvedAt = now;
+            feedback.rejectedAt = null;
+        } else {
+            feedback.rejectedAt = now;
+        }
+        feedback.updatedAt = now;
+        feedback.approvalToken = null;
+        feedback.tokenExpiry = null;
+        await feedback.save();
+
+        return res.json({
+            success: true,
+            feedback: {
+                id: feedback._id.toString(),
+                customerName: feedback.customerName,
+                serviceName: feedback.serviceName,
+                rating: feedback.rating,
+                moderationStatus: feedback.moderationStatus,
+                publicConsent: feedback.publicConsent,
+                displayNameConsent: feedback.displayNameConsent,
+                approvedAt: feedback.approvedAt,
+                rejectedAt: feedback.rejectedAt,
+                updatedAt: feedback.updatedAt
+            }
+        });
+    } catch (error) {
+        console.error('Admin feedback moderate error:', error);
+        return res.status(500).json({ error: 'Failed to update feedback moderation status.' });
+    }
+});
+
+// ============================================================================
+// END SESSION FEEDBACK SYSTEM
+// ============================================================================
+
 app.get('/api/booked-slots', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     const { date, service, serviceKey } = req.query;
@@ -3090,6 +4157,14 @@ export {
     sendReviewNotification,
     Review,
     Booking,
+    Feedback,
+    FEEDBACK_CATEGORIES,
+    ALLOWED_FEEDBACK_TAGS,
+    computeBookingSessionTimes,
+    evaluateBookingFeedbackEligibility,
+    sendFeedbackNotification,
+    createAdminPortalToken,
+    verifyAdminPortalToken,
     SERVICES_MAP,
     getBackendServiceData,
     getServiceDurationMinutes,

@@ -51,6 +51,7 @@
                 <li><a href="#testimonials" class="nav-link"><span>Testimonials</span></a></li>
 
                 <li><a href="#reviews" class="nav-link"><span>Reviews</span></a></li>
+                <li><a href="#session-feedback" class="nav-link"><span>Client Feedback</span></a></li>
                 <li><a href="#contact" class="nav-link"><span>Contact</span></a></li>
             </ul>
         </nav>
@@ -1035,6 +1036,23 @@
         </div>
         </section>
 
+        <!-- Client Session Feedback Section (Separate from Reviews) -->
+        <section id="session-feedback" class="section-padding session-feedback-section">
+        <div class="container reviews-section-container">
+            <h2 class="section-title reveal">Client Session Feedback</h2>
+            <p class="section-subtitle reveal">Experiences shared by our clients</p>
+
+            <div class="session-feedback-showcase reveal">
+                <div id="publicSessionFeedbackContainer" class="reviews-cards-grid session-feedback-grid">
+                    <!-- Approved & consented session feedback cards rendered dynamically -->
+                </div>
+                <div class="reviews-load-more-row">
+                    <button id="loadMoreSessionFeedbackBtn" class="reviews-load-more-btn" type="button" style="display: none;"><span>Load More Session Feedback</span></button>
+                </div>
+            </div>
+        </div>
+        </section>
+
         <!-- Contact Section -->
         <section id="contact" class="section-padding bg-light">
         <div class="container">
@@ -1151,6 +1169,19 @@
         </div>
     </footer>
     </div> <!-- End page-wrapper -->
+
+    <!-- Pending Session Feedback Prompt (shown cleanly to returning clients with eligible sessions) -->
+    <aside id="pendingFeedbackPrompt" class="pending-feedback-prompt" style="display: none;" role="region" aria-label="Pending session feedback reminder">
+        <div class="pending-feedback-prompt-inner">
+            <div class="pending-feedback-badge">Session Completed</div>
+            <h4 class="pending-feedback-title">How Was Your Session?</h4>
+            <p id="pendingFeedbackDesc" class="pending-feedback-desc">Your recent session has ended. We would value your brief feedback.</p>
+            <div class="pending-feedback-actions">
+                <button type="button" id="openPendingFeedbackBtn" class="btn btn-primary pending-feedback-btn"><span>Share Feedback</span></button>
+                <button type="button" id="dismissPendingFeedbackBtn" class="btn btn-outline pending-feedback-later-btn"><span>Later</span></button>
+            </div>
+        </div>
+    </aside>
 
     <!-- Modal Container -->
     <div class="modal-overlay" id="modalOverlay"></div>

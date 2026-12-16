@@ -166,6 +166,10 @@ function openModal(modalType) {
 
 function closeModal() {
     currentGalleryIndex = -1;
+    const wasFeedbackOpen = typeof currentFeedbackModalOpenId !== 'undefined' && currentFeedbackModalOpenId !== null;
+    if (typeof currentFeedbackModalOpenId !== 'undefined') {
+        currentFeedbackModalOpenId = null;
+    }
     modalOverlay.classList.remove('active');
     modalContainer.classList.remove('active');
     document.body.style.overflow = 'auto';
@@ -173,6 +177,9 @@ function closeModal() {
     modalClearTimeout = setTimeout(() => {
         if (!modalContainer.classList.contains('active')) {
             modalContainer.innerHTML = '';
+        }
+        if (wasFeedbackOpen && typeof currentActiveEligibleItem !== 'undefined' && currentActiveEligibleItem && typeof promptDismissedInSession !== 'undefined' && !promptDismissedInSession) {
+            showPendingFeedbackPrompt(currentActiveEligibleItem);
         }
     }, 300);
 }
@@ -1654,6 +1661,7 @@ async function confirmBooking() {
             // Store current booking details for the payment step
             window.currentBooking = {
                 id: data.bookingId,
+                feedbackToken: data.feedbackToken || null,
                 name: name,
                 email: email,
                 phone: phone || data.phone || '',
@@ -1664,6 +1672,12 @@ async function confirmBooking() {
                 fee: data.fee || serviceData.feeFormatted,
                 feeAmount: data.feeAmount || serviceData.fee
             };
+
+            // Save pending feedback credential in localStorage for persisted eligibility checks
+            if (data.bookingId && data.feedbackToken) {
+                savePendingFeedbackBooking(data.bookingId, data.feedbackToken);
+                scheduleNextFeedbackCheck();
+            }
 
             // Refresh slots to correctly show it's no longer available
             await renderTimeSlots();
@@ -1870,6 +1884,10 @@ async function submitPaymentDetails() {
         const data = await response.json();
 
         if (response.ok) {
+            if (data.bookingId && data.feedbackToken) {
+                savePendingFeedbackBooking(data.bookingId, data.feedbackToken);
+                scheduleNextFeedbackCheck();
+            }
             // Hide the submission form, QR code, account card, and notice
             const form = document.getElementById('paymentSubmissionForm');
             if (form) form.style.display = 'none';
@@ -2221,14 +2239,641 @@ function initReviewForm() {
     });
 }
 
-// Initialize Review System on load
+// Initialize Review & Session Feedback Systems on load
 document.addEventListener('DOMContentLoaded', () => {
     initBookingDateMin();
     fetchAndRenderStats();
     fetchAndRenderReviews(1, false);
     initReviewForm();
+    fetchAndRenderPublicSessionFeedback(1, false);
+    initSessionFeedbackMonitor();
 });
 // --- End Dynamic Review System ---
+
+// ==========================================================================
+// SESSION FEEDBACK SYSTEM (CUSTOMER VIEW, AUTO-DISPLAY & PUBLIC SECTION)
+// ==========================================================================
+
+const PENDING_FEEDBACK_STORAGE_KEY = 'asha_pending_feedback_bookings';
+
+const FEEDBACK_CATEGORIES = [
+    {
+        id: 'comfort_trust',
+        title: 'A. Comfort & Trust',
+        tags: [
+            'I felt comfortable during the session.',
+            'I felt heard and understood.',
+            'I felt safe sharing my thoughts.',
+            'The therapist was warm and welcoming.',
+            'I was treated with respect.',
+            'I felt free to express myself.'
+        ]
+    },
+    {
+        id: 'understanding_communication',
+        title: 'B. Understanding & Communication',
+        tags: [
+            'My concerns were understood.',
+            'The therapist listened patiently.',
+            'The conversation was meaningful.',
+            'The guidance was clear and helpful.',
+            'I received thoughtful suggestions.',
+            'I felt encouraged to express myself.'
+        ]
+    },
+    {
+        id: 'session_experience',
+        title: 'C. Session Experience',
+        tags: [
+            'The session was engaging.',
+            'The session was well structured.',
+            'The environment felt comfortable.',
+            'The session met my expectations.',
+            'The time was used effectively.',
+            'The overall experience was positive.'
+        ]
+    },
+    {
+        id: 'personal_growth',
+        title: 'D. Personal Growth & Support',
+        tags: [
+            'I gained a better understanding of myself.',
+            'I learned a new perspective.',
+            'I feel encouraged to work on myself.',
+            'I gained useful coping strategies.',
+            'I feel more confident moving forward.',
+            'The session helped me reflect positively.'
+        ]
+    },
+    {
+        id: 'overall_satisfaction',
+        title: 'E. Overall Satisfaction',
+        tags: [
+            'I would recommend this service.',
+            'I would consider booking another session.',
+            'I appreciated the personalised approach.',
+            'I appreciated the patience and kindness.',
+            'I found the session valuable.',
+            'Overall, I am satisfied with my experience.'
+        ]
+    }
+];
+
+function loadPendingFeedbackBookings() {
+    try {
+        const raw = localStorage.getItem(PENDING_FEEDBACK_STORAGE_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.filter(x => x && x.bookingId && x.token) : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+function savePendingFeedbackBooking(bookingId, token) {
+    if (!bookingId || !token) return;
+    try {
+        const list = loadPendingFeedbackBookings();
+        if (!list.some(x => x.bookingId === bookingId)) {
+            list.push({ bookingId, token, savedAt: Date.now() });
+            localStorage.setItem(PENDING_FEEDBACK_STORAGE_KEY, JSON.stringify(list));
+        }
+    } catch (e) {}
+}
+
+function removePendingFeedbackBooking(bookingId) {
+    if (!bookingId) return;
+    try {
+        const list = loadPendingFeedbackBookings().filter(x => x.bookingId !== bookingId);
+        if (list.length === 0) {
+            localStorage.removeItem(PENDING_FEEDBACK_STORAGE_KEY);
+        } else {
+            localStorage.setItem(PENDING_FEEDBACK_STORAGE_KEY, JSON.stringify(list));
+        }
+    } catch (e) {}
+}
+
+let feedbackEligibilityTimer = null;
+let feedbackPollInterval = null;
+let currentActiveEligibleItem = null;
+let currentFeedbackSessionTokens = new Map();
+let sessionEndReachedIds = new Set();
+let waitingBookingIdsSeenOnPage = new Set();
+let promptDismissedInSession = false;
+let currentFeedbackModalOpenId = null;
+
+function scheduleNextFeedbackCheck(delayMs = 500) {
+    if (feedbackEligibilityTimer) {
+        clearTimeout(feedbackEligibilityTimer);
+    }
+    feedbackEligibilityTimer = setTimeout(() => {
+        checkFeedbackEligibility({ triggeredByTimer: false });
+    }, delayMs);
+}
+
+function hidePendingFeedbackPrompt() {
+    const promptEl = document.getElementById('pendingFeedbackPrompt');
+    if (promptEl) promptEl.style.display = 'none';
+}
+
+function showPendingFeedbackPrompt(item) {
+    if (!item || !item.bookingId) return;
+    currentActiveEligibleItem = item;
+    const promptEl = document.getElementById('pendingFeedbackPrompt');
+    const descEl = document.getElementById('pendingFeedbackDesc');
+    const openBtn = document.getElementById('openPendingFeedbackBtn');
+    const dismissBtn = document.getElementById('dismissPendingFeedbackBtn');
+    if (!promptEl) return;
+
+    if (descEl) {
+        descEl.textContent = `Your ${item.serviceName || 'session'} (${item.sessionDate || ''} ${item.sessionSlot || ''}) has completed. Would you like to share how your session went?`;
+    }
+    promptEl.style.display = 'block';
+
+    if (openBtn) {
+        openBtn.onclick = () => {
+            openFeedbackModal(item);
+        };
+    }
+    if (dismissBtn) {
+        dismissBtn.onclick = () => {
+            promptDismissedInSession = true;
+            hidePendingFeedbackPrompt();
+        };
+    }
+}
+
+async function checkFeedbackEligibility({ triggeredByTimer = false } = {}) {
+    const storedItems = loadPendingFeedbackBookings();
+    if (storedItems.length === 0) {
+        hidePendingFeedbackPrompt();
+        if (feedbackPollInterval) {
+            clearInterval(feedbackPollInterval);
+            feedbackPollInterval = null;
+        }
+        return;
+    }
+
+    storedItems.forEach(i => currentFeedbackSessionTokens.set(i.bookingId, i.token));
+
+    try {
+        const res = await fetch(`${API_URL}/api/feedback/eligibility`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            cache: 'no-store',
+            signal: AbortSignal.timeout(12000),
+            body: JSON.stringify({ items: storedItems })
+        });
+        if (!res.ok) return;
+
+        const data = await res.json();
+        const results = Array.isArray(data.results) ? data.results : [];
+
+        let firstEligible = null;
+        let earliestWaitMs = null;
+        let hasPendingApproval = false;
+
+        for (const r of results) {
+            if (r.shouldRemoveFromClient && r.bookingId) {
+                removePendingFeedbackBooking(r.bookingId);
+                continue;
+            }
+            if (r.eligible) {
+                if (!firstEligible) {
+                    firstEligible = {
+                        ...r,
+                        token: currentFeedbackSessionTokens.get(r.bookingId)
+                    };
+                }
+            } else if (r.waitingForSessionEnd && typeof r.msUntilEnd === 'number' && r.msUntilEnd > 0) {
+                if (r.bookingId) waitingBookingIdsSeenOnPage.add(r.bookingId);
+                if (earliestWaitMs === null || r.msUntilEnd < earliestWaitMs) {
+                    earliestWaitMs = r.msUntilEnd;
+                }
+            } else if (r.reason === 'booking_pending' || r.reason === 'payment_not_verified') {
+                if (r.bookingId) waitingBookingIdsSeenOnPage.add(r.bookingId);
+                hasPendingApproval = true;
+            }
+        }
+
+        if (firstEligible) {
+            const wasWaitingInThisSession = waitingBookingIdsSeenOnPage.has(firstEligible.bookingId);
+            const autoDisplayNow = (triggeredByTimer || wasWaitingInThisSession) && !sessionEndReachedIds.has(firstEligible.bookingId);
+            sessionEndReachedIds.add(firstEligible.bookingId);
+
+            if (autoDisplayNow && !modalContainer.classList.contains('active')) {
+                hidePendingFeedbackPrompt();
+                openFeedbackModal(firstEligible);
+            } else if (!promptDismissedInSession && currentFeedbackModalOpenId !== firstEligible.bookingId) {
+                showPendingFeedbackPrompt(firstEligible);
+            }
+        } else {
+            hidePendingFeedbackPrompt();
+        }
+
+        if (earliestWaitMs !== null && earliestWaitMs <= 12 * 60 * 60 * 1000) {
+            if (feedbackEligibilityTimer) clearTimeout(feedbackEligibilityTimer);
+            const waitDuration = Math.max(1500, Math.min(earliestWaitMs + 1500, 2147483647));
+            feedbackEligibilityTimer = setTimeout(() => {
+                checkFeedbackEligibility({ triggeredByTimer: true });
+            }, waitDuration);
+        } else if (hasPendingApproval && !feedbackPollInterval) {
+            // Gently check every 30s while customer keeps tab open awaiting approval
+            feedbackPollInterval = setInterval(() => {
+                if (document.visibilityState === 'visible') {
+                    checkFeedbackEligibility({ triggeredByTimer: false });
+                }
+            }, 30000);
+        }
+    } catch (err) {
+        console.warn('Could not check session feedback eligibility:', err);
+    }
+}
+
+function initSessionFeedbackMonitor() {
+    if (loadPendingFeedbackBookings().length > 0) {
+        checkFeedbackEligibility({ triggeredByTimer: false });
+    }
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && loadPendingFeedbackBookings().length > 0) {
+            checkFeedbackEligibility({ triggeredByTimer: false });
+        }
+    });
+}
+
+function openFeedbackModal(item) {
+    if (!item || !item.bookingId || !item.token) return;
+    if (typeof modalClearTimeout !== 'undefined' && modalClearTimeout) {
+        clearTimeout(modalClearTimeout);
+    }
+    if (typeof sidebar !== 'undefined' && sidebar && sidebar.classList.contains('open')) {
+        toggleSidebar();
+    }
+
+    currentFeedbackModalOpenId = item.bookingId;
+    hidePendingFeedbackPrompt();
+
+    let selectedRating = 0;
+    const selectedTagsSet = new Set();
+    let isSubmittingFeedback = false;
+
+    const categoriesHtml = FEEDBACK_CATEGORIES.map(cat => `
+        <div class="feedback-category-block">
+            <h4 class="feedback-category-title">${escapeHTML(cat.title)}</h4>
+            <div class="feedback-tags-grid">
+                ${cat.tags.map(tag => `
+                    <button type="button" class="feedback-tag-pill" data-tag="${escapeHTML(tag)}" aria-pressed="false">
+                        ${escapeHTML(tag)}
+                    </button>
+                `).join('')}
+            </div>
+        </div>
+    `).join('');
+
+    const modalHtml = `
+        <div class="modal-header">
+            <h2>How Was Your Session?</h2>
+            <button class="btn-icon modal-close" id="feedbackModalCloseBtn" type="button" aria-label="Close feedback form"><span>&times;</span></button>
+        </div>
+        <div class="modal-body feedback-modal-body" id="feedbackModalBody">
+            <div class="feedback-prefill-card">
+                <div class="feedback-prefill-item">
+                    <span class="feedback-prefill-label">Customer Name</span>
+                    <span class="feedback-prefill-value">${escapeHTML(item.customerName || 'Client')}</span>
+                </div>
+                <div class="feedback-prefill-item">
+                    <span class="feedback-prefill-label">Service Attended</span>
+                    <span class="feedback-prefill-value">${escapeHTML(item.serviceName || 'Counselling Session')}</span>
+                </div>
+            </div>
+
+            <form id="sessionFeedbackForm" novalidate>
+                <div class="form-field" style="margin-bottom: 1.25rem;">
+                    <label>Overall Experience <span style="color:#b91c1c;">*</span></label>
+                    <div class="feedback-stars-row" id="feedbackStarsRow" role="radiogroup" aria-label="Overall experience rating">
+                        ${[1, 2, 3, 4, 5].map(num => `
+                            <button type="button" class="feedback-star-btn" data-rating="${num}" aria-label="${num} star${num > 1 ? 's' : ''}">&#9733;</button>
+                        `).join('')}
+                        <span id="feedbackRatingHint" style="font-size:0.86rem; color:var(--text-muted); margin-left:0.35rem;">Select 1 to 5 stars</span>
+                    </div>
+                </div>
+
+                <div class="form-field" style="margin-bottom: 1.25rem;">
+                    <div class="feedback-tags-header">
+                        <label style="margin:0;">Quick Feedback Tags <span style="font-weight:400; color:var(--text-muted);">(Multi-select)</span></label>
+                        <div class="feedback-tags-controls">
+                            <span id="feedbackSelectedCount" class="feedback-selected-count">0 selected</span>
+                            <button type="button" id="clearFeedbackTagsBtn" class="btn-clear-tags" disabled>Clear Selected Tags</button>
+                        </div>
+                    </div>
+                    <div id="feedbackCategoriesContainer">
+                        ${categoriesHtml}
+                    </div>
+                </div>
+
+                <div class="form-field" style="margin-bottom: 1rem;">
+                    <label for="feedbackOtherInput">Other <span style="font-weight:400; color:var(--text-muted);">(Optional — comments not listed above)</span></label>
+                    <input type="text" id="feedbackOtherInput" class="form-input" maxlength="1000" placeholder="Add a short additional note if you wish...">
+                </div>
+
+                <div class="form-field" style="margin-bottom: 1.25rem;">
+                    <label for="feedbackWrittenInput">Written Feedback <span style="font-weight:400; color:var(--text-muted);">(Optional)</span></label>
+                    <textarea id="feedbackWrittenInput" class="form-input" rows="3" maxlength="2000" placeholder="Share any thoughts or reflections from your session (optional)..." style="resize: vertical; width: 100%;"></textarea>
+                </div>
+
+                <div class="feedback-consent-card" style="margin-bottom: 1.25rem;">
+                    <label class="feedback-checkbox-row" for="feedbackPublicConsent">
+                        <input type="checkbox" id="feedbackPublicConsent">
+                        <span><strong>Public display consent (Optional):</strong> Allow my feedback to be shown publicly under <em>Client Session Feedback</em> after administrator review (displayed anonymously by default).</span>
+                    </label>
+                    <label class="feedback-checkbox-row" id="feedbackNameConsentRow" for="feedbackDisplayNameConsent" style="display: none; padding-left: 1.5rem; color: var(--text-secondary);">
+                        <input type="checkbox" id="feedbackDisplayNameConsent">
+                        <span>Also display my name (${escapeHTML(item.customerName || 'Client')}) alongside my feedback instead of <strong>Anonymous Client</strong>.</span>
+                    </label>
+                </div>
+
+                <div id="feedbackFormAlert" style="display: none; margin-bottom: 1rem;"></div>
+
+                <button type="submit" id="submitFeedbackBtn" class="btn btn-primary full-width">
+                    <span>Submit Feedback</span>
+                </button>
+            </form>
+        </div>
+    `;
+
+    modalContainer.innerHTML = modalHtml;
+    modalOverlay.classList.add('active');
+    modalContainer.classList.add('active');
+    document.body.style.overflow = 'hidden';
+
+    const closeHandler = () => {
+        currentFeedbackModalOpenId = null;
+        closeModal();
+        if (currentActiveEligibleItem && currentActiveEligibleItem.bookingId === item.bookingId && !promptDismissedInSession) {
+            setTimeout(() => showPendingFeedbackPrompt(item), 350);
+        }
+    };
+
+    const closeBtn = document.getElementById('feedbackModalCloseBtn');
+    if (closeBtn) closeBtn.onclick = closeHandler;
+
+    // Star selection
+    const ratingLabels = { 1: 'Poor', 2: 'Fair', 3: 'Good', 4: 'Very Good', 5: 'Excellent' };
+    const starBtns = modalContainer.querySelectorAll('.feedback-star-btn');
+    const ratingHint = document.getElementById('feedbackRatingHint');
+    starBtns.forEach(btn => {
+        btn.addEventListener('click', () => {
+            selectedRating = parseInt(btn.getAttribute('data-rating'), 10);
+            starBtns.forEach(b => {
+                const v = parseInt(b.getAttribute('data-rating'), 10);
+                b.classList.toggle('is-active', v <= selectedRating);
+            });
+            if (ratingHint) ratingHint.textContent = `${selectedRating} / 5 — ${ratingLabels[selectedRating]}`;
+        });
+    });
+
+    // Multi-select tag pills + Clear button
+    const countEl = document.getElementById('feedbackSelectedCount');
+    const clearBtn = document.getElementById('clearFeedbackTagsBtn');
+    const tagPills = modalContainer.querySelectorAll('.feedback-tag-pill');
+
+    function updateTagControls() {
+        const count = selectedTagsSet.size;
+        if (countEl) countEl.textContent = `${count} selected`;
+        if (clearBtn) clearBtn.disabled = count === 0;
+    }
+
+    tagPills.forEach(pill => {
+        pill.addEventListener('click', () => {
+            const tagVal = pill.getAttribute('data-tag');
+            if (selectedTagsSet.has(tagVal)) {
+                selectedTagsSet.delete(tagVal);
+                pill.classList.remove('is-selected');
+                pill.setAttribute('aria-pressed', 'false');
+            } else {
+                selectedTagsSet.add(tagVal);
+                pill.classList.add('is-selected');
+                pill.setAttribute('aria-pressed', 'true');
+            }
+            updateTagControls();
+        });
+    });
+
+    if (clearBtn) {
+        clearBtn.addEventListener('click', () => {
+            selectedTagsSet.clear();
+            tagPills.forEach(p => {
+                p.classList.remove('is-selected');
+                p.setAttribute('aria-pressed', 'false');
+            });
+            updateTagControls();
+        });
+    }
+
+    // Consent sub-checkbox visibility
+    const publicCheck = document.getElementById('feedbackPublicConsent');
+    const nameConsentRow = document.getElementById('feedbackNameConsentRow');
+    const nameConsentCheck = document.getElementById('feedbackDisplayNameConsent');
+    if (publicCheck && nameConsentRow) {
+        publicCheck.addEventListener('change', () => {
+            nameConsentRow.style.display = publicCheck.checked ? 'flex' : 'none';
+            if (!publicCheck.checked && nameConsentCheck) {
+                nameConsentCheck.checked = false;
+            }
+        });
+    }
+
+    // Submit Feedback
+    const form = document.getElementById('sessionFeedbackForm');
+    const alertBox = document.getElementById('feedbackFormAlert');
+    const submitBtn = document.getElementById('submitFeedbackBtn');
+
+    function showFeedbackAlert(msg, isError = true) {
+        if (!alertBox) return;
+        alertBox.className = `feedback-alert ${isError ? 'is-error' : 'is-success'}`;
+        alertBox.textContent = msg;
+        alertBox.style.display = 'block';
+    }
+
+    if (form) {
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (isSubmittingFeedback) return;
+            if (alertBox) alertBox.style.display = 'none';
+
+            if (!selectedRating || selectedRating < 1 || selectedRating > 5) {
+                showFeedbackAlert('Please select an overall experience rating (1 to 5 stars).', true);
+                return;
+            }
+
+            isSubmittingFeedback = true;
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.innerHTML = '<span>Submitting Feedback...</span>';
+            }
+
+            try {
+                const payload = {
+                    bookingId: item.bookingId,
+                    token: item.token,
+                    rating: selectedRating,
+                    selectedTags: Array.from(selectedTagsSet),
+                    otherFeedback: document.getElementById('feedbackOtherInput')?.value.trim() || '',
+                    writtenFeedback: document.getElementById('feedbackWrittenInput')?.value.trim() || '',
+                    publicConsent: Boolean(publicCheck && publicCheck.checked),
+                    displayNameConsent: Boolean(publicCheck && publicCheck.checked && nameConsentCheck && nameConsentCheck.checked)
+                };
+
+                const res = await fetch(`${API_URL}/api/feedback`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: AbortSignal.timeout(20000),
+                    body: JSON.stringify(payload)
+                });
+                const result = await res.json().catch(() => ({}));
+
+                if (res.ok && result.success) {
+                    removePendingFeedbackBooking(item.bookingId);
+                    currentActiveEligibleItem = null;
+                    hidePendingFeedbackPrompt();
+                    const bodyEl = document.getElementById('feedbackModalBody');
+                    if (bodyEl) {
+                        bodyEl.innerHTML = `
+                            <div style="text-align:center; padding: 1.5rem 0.5rem;">
+                                <div style="width:58px; height:58px; margin:0 auto 1rem auto; border-radius:50%; background:rgba(94, 139, 126, 0.14); color:#2c4a3e; display:flex; align-items:center; justify-content:center; font-size:1.8rem; font-weight:700;">&#10003;</div>
+                                <h3 style="margin-bottom:0.6rem; color:var(--primary);">Thank You for Sharing Your Feedback</h3>
+                                <p style="color:var(--text-secondary); max-width:460px; margin:0 auto 1.5rem auto; line-height:1.6;">
+                                    Your session feedback has been saved securely and sent to the practitioner for moderation.
+                                </p>
+                                <button type="button" class="btn btn-primary" onclick="closeModal()"><span>Return to Website</span></button>
+                            </div>
+                        `;
+                    }
+                    currentFeedbackModalOpenId = null;
+                } else if (res.status === 409 || result.alreadySubmitted) {
+                    removePendingFeedbackBooking(item.bookingId);
+                    currentActiveEligibleItem = null;
+                    hidePendingFeedbackPrompt();
+                    showFeedbackAlert('Feedback has already been submitted for this session.', true);
+                    isSubmittingFeedback = false;
+                    if (submitBtn) {
+                        submitBtn.disabled = false;
+                        submitBtn.innerHTML = '<span>Submit Feedback</span>';
+                    }
+                } else {
+                    showFeedbackAlert(result.error || 'Could not submit feedback right now. Please try again.', true);
+                    isSubmittingFeedback = false;
+                    if (submitBtn) {
+                        submitBtn.disabled = false;
+                        submitBtn.innerHTML = '<span>Submit Feedback</span>';
+                    }
+                }
+            } catch (err) {
+                console.error('Feedback submit error:', err);
+                showFeedbackAlert('Network connection delayed. Please try submitting again.', true);
+                isSubmittingFeedback = false;
+                if (submitBtn) {
+                    submitBtn.disabled = false;
+                    submitBtn.innerHTML = '<span>Submit Feedback</span>';
+                }
+            }
+        });
+    }
+}
+
+let currentSessionFeedbackPage = 1;
+
+async function fetchAndRenderPublicSessionFeedback(page = 1, append = false) {
+    const container = document.getElementById('publicSessionFeedbackContainer');
+    const loadMoreBtn = document.getElementById('loadMoreSessionFeedbackBtn');
+    if (!container) return;
+
+    try {
+        const res = await fetch(`${API_URL}/api/feedback/public?page=${page}&limit=6`, {
+            cache: 'no-store',
+            signal: AbortSignal.timeout(12000)
+        });
+        if (!res.ok) return;
+
+        const data = await res.json();
+        const list = Array.isArray(data.feedback) ? data.feedback : [];
+        const pagination = data.pagination;
+
+        if (!append && list.length === 0) {
+            container.innerHTML = '<p style="text-align:center; color:var(--text-secondary); font-style:italic; grid-column: 1 / -1; width: 100%; padding: 1.5rem 0;">Verified client session reflections will appear here once shared with consent.</p>';
+            if (loadMoreBtn) loadMoreBtn.style.display = 'none';
+            return;
+        }
+
+        const cardsHtml = list.map(fb => {
+            const stars = '&#9733;'.repeat(fb.rating || 5) + '&#9734;'.repeat(5 - (fb.rating || 5));
+            const tags = Array.isArray(fb.selectedTags) ? fb.selectedTags : [];
+            const tagsMarkup = tags.length > 0
+                ? `<div class="feedback-public-tags">${tags.map(t => `<span class="feedback-public-tag">${escapeHTML(t)}</span>`).join('')}</div>`
+                : '';
+            const writtenMarkup = fb.writtenFeedback
+                ? `<blockquote class="feedback-public-quote">"${escapeHTML(fb.writtenFeedback)}"</blockquote>`
+                : '';
+            const otherMarkup = fb.otherFeedback
+                ? `<p style="font-size:0.88rem; color:var(--text-secondary); margin:0;">${escapeHTML(fb.otherFeedback)}</p>`
+                : '';
+            const displayDate = fb.approvedAt
+                ? new Date(fb.approvedAt).toLocaleDateString('en-IN', { month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' })
+                : 'Verified Session';
+
+            return `
+                <article class="session-feedback-card">
+                    <div>
+                        <div class="review-card-top" style="margin-bottom:0.5rem;">
+                            <h4 class="review-card-name">${escapeHTML(fb.displayName || 'Anonymous Client')}</h4>
+                            <div class="review-card-stars" aria-label="${fb.rating} out of 5 stars">${stars}</div>
+                        </div>
+                        <div style="margin-bottom:0.85rem;">
+                            <span class="feedback-service-pill">${escapeHTML(fb.serviceName || 'Counselling Session')}</span>
+                        </div>
+                        ${tagsMarkup}
+                    </div>
+                    ${writtenMarkup || otherMarkup ? `<div style="display:flex; flex-direction:column; gap:0.5rem;">${writtenMarkup}${otherMarkup}</div>` : ''}
+                    <div class="review-card-footer">
+                        <span class="review-card-location">Verified Client Session</span>
+                        <span>${escapeHTML(displayDate)}</span>
+                    </div>
+                </article>
+            `;
+        }).join('');
+
+        if (append) {
+            container.insertAdjacentHTML('beforeend', cardsHtml);
+        } else {
+            container.innerHTML = cardsHtml;
+        }
+
+        if (loadMoreBtn) {
+            if (pagination && pagination.hasNextPage) {
+                loadMoreBtn.style.display = 'inline-flex';
+                loadMoreBtn.onclick = () => {
+                    loadMoreBtn.textContent = 'Loading...';
+                    loadMoreBtn.disabled = true;
+                    currentSessionFeedbackPage++;
+                    fetchAndRenderPublicSessionFeedback(currentSessionFeedbackPage, true).finally(() => {
+                        loadMoreBtn.textContent = 'Load More Session Feedback';
+                        loadMoreBtn.disabled = false;
+                    });
+                };
+            } else {
+                loadMoreBtn.style.display = 'none';
+            }
+        }
+    } catch (err) {
+        console.warn('Error loading public session feedback:', err);
+    }
+}
+
+window.FEEDBACK_CATEGORIES = FEEDBACK_CATEGORIES;
+window.openFeedbackModal = openFeedbackModal;
+window.checkFeedbackEligibility = checkFeedbackEligibility;
+window.savePendingFeedbackBooking = savePendingFeedbackBooking;
+window.fetchAndRenderPublicSessionFeedback = fetchAndRenderPublicSessionFeedback;
 
 // Experience Expandable Panels Logic
 function openExperiencePanel(element) {
